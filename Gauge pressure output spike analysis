@@ -1,0 +1,3070 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+analyze_pressure_spikes.py
+==========================
+
+Detect and characterize short-lived pressure-spike / transient events in the
+analog output of vacuum gauges (e.g. capacitance diaphragm gauges, CDG), with
+support for MULTI-CHANNEL side-by-side gauge comparison.
+
+Primary use cases
+-----------------
+1. Vibration-shock testing: does a mechanical shock make the gauge report a
+   false pressure spike?  (transient ring-down, gauge-specific)
+2. Gauge-vs-gauge comparison: how do two gauges (e.g. SYNE vs MKS) respond to
+   the same real pressure event?  (response lag, rise time, overshoot, decay)
+
+Supported input formats
+-----------------------
+DAQ CSV export with repeated per-channel header blocks.  Each channel
+contributes TWO columns (its own time column + its value column):
+
+  Single channel::
+
+    Timestamp,7/17/2026 3:05:03 PM
+    Interval,1E-05
+    Channel name,"Input 0"
+    Unit,"V"
+    0,1.5504384276079199
+    ...
+
+  Two channels (side by side)::
+
+    Timestamp,8/3/2026 5:17:27 PM,Timestamp,8/3/2026 5:17:27 PM
+    Interval,0.0002,Interval,0.0002
+    Channel name,"MKS",Channel name,"SYNE"
+    Unit,"V",Unit,"V"
+    0,0.00403,0,-0.00714
+    ...
+
+Any number of channels is handled; labels are taken from the "Channel name"
+header row (override with --labels).
+
+Selecting input files
+---------------------
+Run with no arguments and a file picker opens (multi-select with Ctrl/Shift click)::
+
+    python analyze_pressure_spikes.py
+
+  * one file selected   -> analyzed immediately, nothing further is asked
+  * several selected    -> you are asked whether to MERGE them:
+        YES -> all their channels are put on one time base and analyzed as a
+               single multi-channel recording, plotted side by side and compared
+               directly against each other (see merge_recordings for the exact
+               alignment and resampling rules)
+        NO  -> each file is analyzed independently, with its own plots and
+               result files in its own subdirectory
+
+The same thing from the command line, skipping the prompt::
+
+    python analyze_pressure_spikes.py --csv a.csv                 # single file
+    python analyze_pressure_spikes.py --csv a.csv b.csv --merge
+    python analyze_pressure_spikes.py --csv a.csv b.csv --no-merge
+    python analyze_pressure_spikes.py --batch "folder/*.csv"      # all, separately
+
+Region selection
+----------------
+Two time regions drive the analysis, and BOTH apply to every channel so the
+gauges are always compared over identical time frames:
+
+  * BACKGROUND region -- where the user considers the signal to be quiet.
+    Defines the baseline and the noise level (sigma) used for every threshold,
+    and gets a full noise characterization of its own.
+  * ANALYSIS window -- the time frame in which events are detected/analyzed.
+
+Choose them either interactively (drag on the plot) or from the command line::
+
+    python analyze_pressure_spikes.py --csv data.csv --interactive
+    python analyze_pressure_spikes.py --csv data.csv --background 0 2.9 --window 2.9 4.6
+
+If neither is given, the background is estimated robustly over the whole record
+(sigma-clipped median) and the analysis window is the whole record.
+
+What is measured
+----------------
+Per background region, per channel (noise characterization)
+    mean/median baseline, std, MAD-sigma, RMS, peak-to-peak, drift slope,
+    Gaussianity (skew/kurtosis), noise spectral density [V/sqrt(Hz)],
+    dominant noise frequencies, Allan deviation vs averaging time.
+
+Per detected event, per channel
+    Timing      -- onset, first/max peak, end, duration, envelope FWHM,
+                   time above N-sigma, settling time
+    Intensity   -- peak V and deviation, amplitude in sigma (SNR), peak-to-peak,
+                   RMS, impulse (integral V*dt), absolute impulse, energy
+    Ring-down   -- ringing peaks, ringing frequency, decay tau, natural
+                   frequency, damping ratio zeta, quality factor Q
+    Edges       -- 10-90% rise time, 90-10% fall time, max slew rate dV/dt
+    Curvature   -- ring-down extrema, inflection points, steepest rise/fall
+    Shape       -- crest factor, skewness, kurtosis, rise/fall asymmetry
+    Signature   -- bipolarity, net/absolute impulse ratio, post-event offset,
+                   returns-to-baseline, cross-channel confirmation
+
+Per channel pair (side-by-side comparison)
+    peak-time difference, cross-correlation lag (sub-sample interpolated),
+    peak amplitude ratio, rise-time / FWHM / decay-tau comparison, shape
+    correlation, and which gauge leads.
+
+Spectral analysis, per channel
+    Welch PSD of the background (noise floor) vs the event window, and a
+    spectrogram of the analysis window -- useful for identifying the mechanical
+    resonance excited by a shock.
+
+Outputs (in --outdir)
+---------------------
+    background_noise.csv   noise metrics per channel
+    spike_summary.csv      one row per (channel, event), all scalar metrics
+    spike_peaks.csv        one row per individual ringing peak
+    channel_comparison.csv one row per channel pair per event
+    overview.png           all channels, regions shaded, events marked
+    comparison.png         channels overlaid + normalized + cross-correlation
+    spectrum_<channel>.png PSD + spectrogram + noise histogram
+    event_<channel>_<n>.png annotated per-event detail
+
+Dependencies:  numpy, scipy, pandas, matplotlib  (tkinter for --interactive)
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+
+# Backend must be chosen before pyplot is imported. Only use an interactive
+# backend when the user actually asked for interactive region selection.
+import matplotlib
+_WANT_INTERACTIVE = any(a in ("-i", "--interactive") for a in sys.argv)
+if _WANT_INTERACTIVE:
+    try:
+        matplotlib.use("TkAgg")
+    except Exception:
+        matplotlib.use("Agg")
+        _WANT_INTERACTIVE = False
+else:
+    matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.widgets import SpanSelector
+
+from scipy.ndimage import uniform_filter1d
+from scipy.signal import (find_peaks, peak_widths, savgol_filter, hilbert,
+                          welch, spectrogram, correlate, correlation_lags,
+                          iirnotch, filtfilt)
+from scipy.optimize import curve_fit
+from scipy.stats import skew, kurtosis
+
+
+# ============================================================================
+# Configuration
+# ============================================================================
+@dataclass
+class Config:
+    """All tunable analysis parameters (see argparse at the bottom)."""
+    csv: str = ""
+    outdir: str = "spike_analysis_output"
+
+    # --- region selection ---
+    background: tuple | None = None    # (t0, t1) quiet region; None -> auto-estimate
+    window: tuple | None = None        # (t0, t1) analysis window; None -> whole record
+    interactive: bool = False
+
+    # --- baseline / noise estimation (auto fallback) ---
+    baseline_clip_sigma: float = 4.0
+    baseline_iters: int = 5
+
+    # --- event (envelope) detection ---
+    env_window_ms: float = 3.0         # moving-RMS window for the energy envelope
+    detect_hi_sigma: float = 6.0       # envelope must exceed this (in background-env sigma)
+    detect_lo_sigma: float = 3.0       # ...and fall below this to end the event (hysteresis)
+    merge_gap_ms: float = 30.0         # events closer than this are merged
+    pad_ms: float = 15.0               # padding added each side of an event window
+    min_event_ms: float = 2.0          # discard events shorter than this
+    min_peak_sigma: float = 8.0        # min peak amplitude (sigma) to count as a major spike
+
+    # --- second detection pass: ripple-suppressed "mean shift" ---
+    # The energy-envelope pass above judges events by AMPLITUDE relative to sigma.
+    # That fails when the background is a coherent ripple rather than random noise:
+    # sigma then measures the ripple, so a clearly visible spike can sit at only
+    # ~3 sigma while the ripple itself reaches ~2 sigma -- far too little margin.
+    # A coherent ripple averages to zero over its own period, but a genuine
+    # pressure excursion does not, so a local MEAN over several ripple periods
+    # separates them. Run it at several window scales and take the union.
+    lf_enable: bool = True
+    lf_scales_ms: tuple = (20.0, 50.0, 100.0, 200.0)
+    lf_margin: float = 1.3             # threshold = background extreme x this
+    lf_floor_sigma: float = 4.0        # ...but never below this many sigma of the statistic
+    lf_min_raw_sigma: float = 2.75     # an event found here must ALSO reach this raw
+                                       # amplitude, which rejects slow wander of a
+                                       # colored background masquerading as an event
+
+    # --- background normalization ("de-ripple") ---
+    # Removes the COHERENT part of the background -- narrow spectral lines that are
+    # present whether or not anything is happening -- so the sensor's actual response
+    # to the shock can be compared between sensors on equal terms.
+    normalize_enable: bool = True
+    notch_q: float = 8.0               # notch sharpness; higher = narrower
+    notch_harmonics: int = 4           # fundamental + this many harmonics
+    notch_min_power_ratio: float = 3.0 # a line must exceed this x median background PSD
+    notch_protect_frac: float = 0.25   # NEVER notch within this fraction of the event's
+                                       # own oscillation frequency, or a real ring-down
+                                       # gets deleted along with the interference
+    notch_min_cycles: float = 2.0      # a line must fit at least this many cycles inside
+                                       # the shortest event, otherwise it lives on the
+                                       # same timescale as the event and cannot be
+                                       # separated from it (this is what protects a
+                                       # smooth low-frequency pulse from being notched)
+    normalize_min_var_removed: float = 5.0   # only report if it removes at least this %
+
+    # --- individual ringing-peak detection ---
+    peak_prominence_sigma: float = 3.0
+    peak_min_distance_ms: float = 1.0
+
+    # --- smoothing for derivatives / inflection points ---
+    savgol_window_ms: float = 0.7      # light: preserves true peak slew rate
+    savgol_order: int = 3
+    inflection_smooth_ms: float = 2.5  # heavier: used for 2nd-derivative / inflections
+    extrema_prominence_sigma: float = 2.0
+
+    # --- duration / settling thresholds ---
+    above_thr_sigma: float = 4.0
+    settle_sigma: float = 3.0
+    post_window_ms: float = 25.0       # window after settling for the residual-offset check
+
+    # --- spectral analysis ---
+    psd_nperseg: int = 4096            # Welch segment length (clipped to data length)
+    spec_nperseg: int = 0              # spectrogram segment length (0 -> auto from fs,
+                                       # targeting ~20 Hz resolution so slow ring-downs
+                                       # are actually resolved)
+    fmax_hz: float = 0.0               # upper frequency limit for plots (0 -> Nyquist)
+    resonance_ratio: float = 6.0       # event/background PSD ratio to call a line an
+                                       # "excited resonance"
+
+    # --- cross-channel comparison ---
+    ref_channel: str = ""              # reference channel name for lag sign (default: first)
+    overlap_frac: float = 0.5          # min time overlap to call events "the same event"
+
+    # --- event-count reconciliation across channels ---
+    # A slowly decaying channel can keep one event "open" right through the next one,
+    # swallowing it: the hysteresis release level is never reached, so a second shock
+    # riding on the decay tail never becomes its own event. Measured on real data, the
+    # second shock was a 1.4x step (4.1 sigma) above the tail on one gauge while being
+    # a 25x step (101 sigma) on another, so absolute-amplitude thresholds cannot fix it.
+    # Instead, split a span where the signal genuinely RE-RISES after decaying, guided
+    # by the event times other channels already found (the same shock hit them all).
+    reconcile_channels: bool = True
+    expect_events: int = 0             # >0 = user says how many events to expect
+    split_min_sigma: float = 2.5       # min re-rise above the local minimum to split
+    split_min_sep_ms: float = 150.0    # candidate must be this far from span edges/peak
+
+
+# ============================================================================
+# Data model
+# ============================================================================
+@dataclass
+class Channel:
+    name: str
+    unit: str
+    v: np.ndarray
+    baseline: float = 0.0
+    sigma: float = 0.0
+    noise: dict = field(default_factory=dict)
+    env: np.ndarray | None = None
+
+
+@dataclass
+class Recording:
+    path: str
+    t: np.ndarray
+    dt: float
+    fs: float
+    channels: list
+
+
+# ============================================================================
+# Loading
+# ============================================================================
+def _is_number(s: str) -> bool:
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
+
+
+def _short_tags(paths, maxlen=22):
+    """Shortest DISTINGUISHING label for each file, for use in channel names.
+
+    Strips the words the filenames have in common at both ends, so
+    "1 mbar large volume release SYNE Monitoring vs MKS 5 kHz sampling" becomes
+    just "Monitoring". Falls back to the full stem when nothing distinguishes them,
+    then caps the length -- these end up inside channel names, plot legends and
+    axis labels, so a 60-character tag would make the figures unreadable.
+    """
+    stems = [os.path.splitext(os.path.basename(p))[0] for p in paths]
+    if len(stems) < 2:
+        return stems
+    words = [s.split() for s in stems]
+    pre = 0
+    while all(len(w) > pre + 1 for w in words) and len({w[pre] for w in words}) == 1:
+        pre += 1
+    suf = 0
+    while (all(len(w) > pre + suf + 1 for w in words)
+           and len({w[-1 - suf] for w in words}) == 1):
+        suf += 1
+    tags = []
+    for w, s in zip(words, stems):
+        mid = w[pre:len(w) - suf] if suf else w[pre:]
+        tags.append(" ".join(mid) if mid else s)
+
+    # cap length, breaking on a word boundary when that keeps enough of the name
+    capped = []
+    for t in tags:
+        if len(t) > maxlen:
+            head = t[:maxlen]
+            cut = head.rsplit(" ", 1)[0] if " " in head else head
+            if len(cut) < maxlen // 2:
+                cut = head
+            t = cut.rstrip() + "~"
+        capped.append(t)
+    if len(set(capped)) != len(capped):  # still ambiguous -> disambiguate by position
+        capped = [f"{t} #{i + 1}" for i, t in enumerate(capped)]
+    return capped
+
+
+def merge_recordings(recs, tags):
+    """Combine several recordings into ONE multi-channel Recording.
+
+    Used when the user asks for selected files to be analyzed "as if they were
+    measured at the same time": every channel of every file lands on a common
+    time base, so they can be plotted side by side and compared directly.
+
+    Alignment rules (all reported back to the caller as notes):
+      * Records are aligned at their own start time, i.e. t = 0 for all of them.
+      * Identical sampling rate  -> samples are used as-is (NO interpolation), so
+        results match analyzing the file on its own exactly. Extra samples beyond
+        the shortest record are dropped.
+      * Differing sampling rates -> everything is resampled onto the HIGHEST rate
+        present, by linear interpolation, over the longest duration all records
+        share. Upsampling invents no information, so the upsampled channel's
+        spectrum above its own Nyquist is meaningless -- this is called out.
+    """
+    notes = []
+    dts = [float(r.dt) for r in recs]
+    ref = dts[0]
+    same_dt = all(abs(d - ref) / max(ref, 1e-30) < 1e-6 for d in dts)
+
+    chans = []
+    if same_dt:
+        n = min(len(r.t) for r in recs)
+        t = recs[0].t[:n] - recs[0].t[0]
+        dt = ref
+        for r, tag in zip(recs, tags):
+            if len(r.t) > n:
+                notes.append(f"'{tag}': truncated {len(r.t):,} -> {n:,} samples "
+                             f"to the shortest record")
+            for ch in r.channels:
+                chans.append(Channel(name=f"{ch.name} ({tag})", unit=ch.unit,
+                                     v=np.array(ch.v[:n], dtype=float)))
+        notes.append(f"all records share {1.0 / dt:,.0f} Hz; aligned by sample index "
+                     f"with no interpolation")
+    else:
+        dt = min(dts)
+        dur = min(float(r.t[-1] - r.t[0]) for r in recs)
+        n = int(np.floor(dur / dt)) + 1
+        t = np.arange(n) * dt
+        notes.append("sampling rates differ (" +
+                     ", ".join(f"'{tag}' {1.0 / d:,.0f} Hz" for tag, d in zip(tags, dts)) +
+                     f"); resampled onto a common {1.0 / dt:,.0f} Hz grid")
+        notes.append(f"common duration {dur:.6f} s ({n:,} samples per channel)")
+        for r, tag in zip(recs, tags):
+            rel = r.t - r.t[0]
+            for ch in r.channels:
+                chans.append(Channel(name=f"{ch.name} ({tag})", unit=ch.unit,
+                                     v=np.interp(t, rel, ch.v)))
+            if r.dt > dt * (1 + 1e-6):
+                notes.append(f"'{tag}': UPSAMPLED {1.0 / r.dt:,.0f} -> {1.0 / dt:,.0f} Hz "
+                             f"by interpolation; it carries no real information above "
+                             f"{0.5 / r.dt:,.0f} Hz, so ignore its spectrum above that")
+
+    seen = {}
+    for ch in chans:
+        if ch.name in seen:
+            seen[ch.name] += 1
+            ch.name = f"{ch.name} #{seen[ch.name]}"
+        else:
+            seen[ch.name] = 1
+
+    notes.append("ONE background region and ONE analysis window apply to every merged "
+                 "channel; if an event happens at a different time in each file, a "
+                 "window that is quiet in one file may contain the event in another")
+
+    rec = Recording(path=f"MERGED - {len(recs)} files", t=t, dt=dt,
+                    fs=1.0 / dt if dt else np.nan, channels=chans)
+    return rec, notes
+
+
+def ask_expected_events():
+    """Ask how many events to expect. Returns 0 for "decide automatically".
+
+    Tries a GUI dialog first (matching the file picker the user already sees), then a
+    terminal prompt, and gives up silently when neither is available so that scripted
+    and headless runs never block.
+    """
+    try:
+        import tkinter as tk
+        from tkinter import simpledialog
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        try:
+            v = simpledialog.askinteger(
+                "How many events?",
+                "How many shock events do you expect in EACH channel?\n\n"
+                "Channels that find fewer are re-examined at the times the other\n"
+                "channels fired, and an event is split only where the signal\n"
+                "genuinely rises again.\n\n"
+                "Leave empty or press Cancel to decide automatically.",
+                parent=root, minvalue=0, maxvalue=10000)
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+        return int(v) if v else 0
+    except Exception:
+        pass
+    try:
+        if sys.stdin is not None and sys.stdin.isatty():
+            s = input("How many events do you expect per channel? "
+                      "[Enter = decide automatically]: ").strip()
+            return int(s) if s else 0
+    except Exception:
+        pass
+    return 0
+
+
+def gui_select_inputs(merge_pref=None):
+    """Open a native file picker (multi-select) and, for >1 file, ask about merging.
+
+    Returns (files, merge, error):
+      files -- list of absolute paths, empty if the user cancelled
+      merge -- True/False for multiple files, None for a single file
+      error -- a message if no GUI is available, else None
+    """
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox
+    except Exception as e:                                  # no Tk on this Python
+        return None, None, f"tkinter is not available ({e})"
+
+    try:
+        root = tk.Tk()
+    except Exception as e:                                  # no display / session
+        return None, None, f"cannot open a GUI window ({e})"
+
+    root.withdraw()
+    try:
+        root.attributes("-topmost", True)
+    except Exception:
+        pass
+    try:
+        start = os.path.join(os.path.expanduser("~"), "Desktop")
+        if not os.path.isdir(start):
+            start = os.getcwd()
+        paths = filedialog.askopenfilenames(
+            parent=root,
+            title="Select one or more DAQ CSV files to analyze  "
+                  "(Ctrl+click / Shift+click to select several)",
+            initialdir=start,
+            filetypes=[("CSV data files", "*.csv"), ("All files", "*.*")])
+        files = [os.path.abspath(p) for p in paths]
+        if not files:
+            return [], None, None
+
+        merge = None
+        if len(files) > 1:
+            if merge_pref is not None:
+                merge = merge_pref
+            else:
+                listing = "\n".join(f"   - {os.path.basename(f)}" for f in files[:8])
+                if len(files) > 8:
+                    listing += f"\n   ... and {len(files) - 8} more"
+                merge = messagebox.askyesno(
+                    "Merge the selected files?",
+                    f"You selected {len(files)} files:\n{listing}\n\n"
+                    "YES  -  Merge them.\n"
+                    "Treat the files as if they were measured at the same time: all "
+                    "their channels go on one time base, are plotted side by side, and "
+                    "are compared directly against each other.\n\n"
+                    "NO  -  Analyze them separately.\n"
+                    "Each file is analyzed on its own and gets its own plots and "
+                    "result files.",
+                    parent=root)
+        return files, merge, None
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def load_data(path: str) -> Recording:
+    """Read a DAQ CSV with one or more side-by-side channel blocks.
+
+    Each channel contributes two columns (time, value). Metadata is read from
+    the repeated header rows (values sit at odd field positions).
+    """
+    if not os.path.isfile(path):
+        sys.exit(f"ERROR: input file not found:\n  {path}")
+
+    meta_rows, data_start = {}, 0
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+        for i, line in enumerate(fh):
+            fields = [f.strip().strip('"') for f in line.rstrip("\n").split(",")]
+            if fields and _is_number(fields[0]):
+                data_start = i
+                break
+            if fields:
+                meta_rows[fields[0].lower()] = fields[1::2]  # one entry per channel
+
+    df = pd.read_csv(path, skiprows=data_start, header=None)
+    df = df.apply(pd.to_numeric, errors="coerce")
+
+    ncol = df.shape[1]
+    if ncol < 2:
+        sys.exit(f"ERROR: expected at least 2 columns (time,value), got {ncol}.")
+    nch = ncol // 2
+    if ncol % 2:
+        print(f"  NOTE: {ncol} columns is not a multiple of 2; ignoring the last column.")
+
+    names = meta_rows.get("channel name", [])
+    units = meta_rows.get("unit", [])
+    intervals = meta_rows.get("interval", [])
+
+    # master time base = first channel's time column, rows where it is finite
+    t_master = df.iloc[:, 0].to_numpy(dtype=float)
+    good = np.isfinite(t_master)
+    t_master = t_master[good]
+
+    channels = []
+    for c in range(nch):
+        tc = df.iloc[:, 2 * c].to_numpy(dtype=float)[good]
+        vc = df.iloc[:, 2 * c + 1].to_numpy(dtype=float)[good]
+        nm = names[c] if c < len(names) and names[c] else f"ch{c + 1}"
+        un = units[c] if c < len(units) and units[c] else "V"
+        if c > 0 and not np.allclose(tc, t_master, rtol=0, atol=1e-9, equal_nan=True):
+            print(f"  WARNING: channel '{nm}' time column differs from the first "
+                  f"channel's; using the first channel's time base.")
+        # forward/backward-fill isolated NaNs in the value column
+        if np.isnan(vc).any():
+            idx = np.arange(len(vc))
+            ok = ~np.isnan(vc)
+            if ok.sum() >= 2:
+                vc = np.interp(idx, idx[ok], vc[ok])
+                print(f"  NOTE: channel '{nm}' had {(~ok).sum()} NaN sample(s); interpolated.")
+        channels.append(Channel(name=nm, unit=un, v=vc))
+
+    dt = float(np.median(np.diff(t_master))) if len(t_master) > 1 else np.nan
+    if intervals and _is_number(intervals[0]):
+        hdr_dt = float(intervals[0])
+        if np.isfinite(dt) and abs(hdr_dt - dt) / max(dt, 1e-30) > 0.01:
+            print(f"  NOTE: header Interval={hdr_dt:g} s disagrees with the data "
+                  f"({dt:g} s); using the data.")
+        elif not np.isfinite(dt):
+            dt = hdr_dt
+    return Recording(path=path, t=t_master, dt=dt,
+                     fs=(1.0 / dt if dt else np.nan), channels=channels)
+
+
+# ============================================================================
+# Baseline, noise & background characterization
+# ============================================================================
+def robust_baseline(v, clip_sigma=4.0, iters=5):
+    """Sigma-clipped median baseline + MAD-based noise sigma (whole-record fallback)."""
+    mask = np.ones_like(v, dtype=bool)
+    baseline = float(np.median(v))
+    sigma = float(1.4826 * np.median(np.abs(v - baseline)))
+    for _ in range(iters):
+        baseline = float(np.median(v[mask]))
+        sigma = float(1.4826 * np.median(np.abs(v[mask] - baseline)))
+        if sigma == 0:
+            break
+        new_mask = np.abs(v - baseline) < clip_sigma * sigma
+        if new_mask.sum() == mask.sum():
+            break
+        mask = new_mask
+    return baseline, sigma
+
+
+def allan_deviation(x, dt, taus):
+    """Non-overlapping Allan deviation at the requested averaging times."""
+    out = {}
+    for tau in taus:
+        m = int(round(tau / dt))
+        if m < 1 or len(x) // m < 3:
+            continue
+        k = len(x) // m
+        means = x[:k * m].reshape(k, m).mean(axis=1)
+        d = np.diff(means)
+        out[tau] = float(np.sqrt(0.5 * np.mean(d * d)))
+    return out
+
+
+def analyze_background(t, v, dt, sl, cfg: Config):
+    """Full noise characterization of the user-defined background region."""
+    tb, vb = t[sl], v[sl]
+    n = len(vb)
+    N = {"n_samples": int(n),
+         "t_start_s": float(tb[0]) if n else np.nan,
+         "t_end_s": float(tb[-1]) if n else np.nan,
+         "duration_s": float(tb[-1] - tb[0]) if n > 1 else 0.0}
+    if n < 8:
+        return N
+
+    mean = float(np.mean(vb))
+    N["mean_V"] = mean
+    N["median_V"] = float(np.median(vb))
+    N["std_V"] = float(np.std(vb, ddof=1))
+    N["mad_sigma_V"] = float(1.4826 * np.median(np.abs(vb - np.median(vb))))
+    N["rms_ac_V"] = float(np.sqrt(np.mean((vb - mean) ** 2)))
+    N["peak_to_peak_V"] = float(vb.max() - vb.min())
+    N["min_V"] = float(vb.min())
+    N["max_V"] = float(vb.max())
+    N["crest_factor"] = float(np.max(np.abs(vb - mean)) / N["rms_ac_V"]) if N["rms_ac_V"] else np.nan
+
+    # linear drift across the background window
+    if n > 2:
+        sl_fit = np.polyfit(tb - tb[0], vb, 1)
+        N["drift_V_per_s"] = float(sl_fit[0])
+        N["drift_total_V"] = float(sl_fit[0] * (tb[-1] - tb[0]))
+    # Gaussianity of the noise
+    N["skewness"] = float(skew(vb))
+    N["kurtosis"] = float(kurtosis(vb))
+
+    # ADC quantization step (spacing of the distinct levels actually present).
+    # Comparing it to the RMS noise tells you whether the measurement is
+    # quantization-limited or genuinely noise-limited.
+    uq = np.unique(vb)
+    if len(uq) > 3:
+        step = float(np.median(np.diff(uq)))
+        N["quantization_step_V"] = step
+        N["distinct_levels"] = int(len(uq))
+        N["rms_noise_in_lsb"] = float(N["rms_ac_V"] / step) if step > 0 else np.nan
+
+    # noise spectral density via Welch
+    N["_nyquist_hz"] = 0.5 / dt if dt else np.nan
+    nps = int(min(cfg.psd_nperseg, 2 ** int(np.floor(np.log2(max(n, 8))))))
+    if nps >= 8:
+        f, P = welch(vb - mean, fs=1.0 / dt, nperseg=nps)
+        asd = np.sqrt(P)                       # V/sqrt(Hz)
+        N["noise_asd_median_V_per_rtHz"] = float(np.median(asd[1:])) if len(asd) > 1 else np.nan
+        # Where the noise POWER actually is. Ranking spectral peaks by PSD height
+        # is misleading (a narrow DAQ spike can tower over the broad low-frequency
+        # ripple that carries essentially all the variance), so rank candidate
+        # lines by the power they actually contribute and also report the
+        # cumulative-power frequencies.
+        if len(P) > 3:
+            df_bin = float(f[1] - f[0]) if len(f) > 1 else 1.0
+            Pac = P[1:]
+            fac = f[1:]
+            tot = float(Pac.sum() * df_bin)
+            if tot > 0:
+                cum = np.cumsum(Pac) * df_bin
+                for frac, key in ((0.5, "noise_f50_Hz"), (0.9, "noise_f90_Hz"),
+                                  (0.99, "noise_f99_Hz")):
+                    N[key] = float(fac[min(int(np.searchsorted(cum, frac * tot)),
+                                           len(fac) - 1)])
+                N["noise_largest_bin_Hz"] = float(fac[int(np.argmax(Pac))])
+
+            med = float(np.median(Pac))
+            pk, props = find_peaks(Pac, prominence=med * 3 if med > 0 else None)
+            entries = []
+            if len(pk) and tot > 0:
+                w, _, lo_ips, hi_ips = peak_widths(Pac, pk, rel_height=0.9)
+                for j, p in enumerate(pk):
+                    a = max(0, int(np.floor(lo_ips[j])))
+                    b = min(len(Pac), int(np.ceil(hi_ips[j])) + 1)
+                    power = float(Pac[a:b].sum() * df_bin)
+                    entries.append((power, int(p)))
+                # keep only lines carrying a non-trivial share of the variance
+                entries = [e for e in entries if e[0] / tot >= 0.01]
+                entries.sort(key=lambda e: e[0], reverse=True)
+            for j in range(3):
+                if j < len(entries):
+                    power, p = entries[j]
+                    N[f"noise_peak{j + 1}_Hz"] = float(fac[p])
+                    N[f"noise_peak{j + 1}_V_per_rtHz"] = float(asd[p + 1])
+                    N[f"noise_peak{j + 1}_power_frac"] = float(power / tot)
+                else:
+                    N[f"noise_peak{j + 1}_Hz"] = np.nan
+                    N[f"noise_peak{j + 1}_V_per_rtHz"] = np.nan
+                    N[f"noise_peak{j + 1}_power_frac"] = np.nan
+        N["_psd_f"], N["_psd_P"] = f, P
+
+    # Allan deviation vs averaging time (stability / drift character)
+    dur = tb[-1] - tb[0]
+    taus = [x for x in (1e-3, 1e-2, 1e-1, 1.0) if x < dur / 3]
+    ad = allan_deviation(vb, dt, taus)
+    for tau, val in ad.items():
+        N[f"allan_dev_{tau:g}s_V"] = val
+    return N
+
+
+def excited_resonances(v, fs, bg_slice, win_slice, cfg: Config, top=5):
+    """Frequencies present in the event window but NOT in the background.
+
+    Dividing the event-window PSD by the background PSD isolates the lines the
+    disturbance actually excited -- for a shock test these are the mechanical
+    resonances of the gauge/diaphragm, which is exactly what distinguishes a
+    vibration artifact from a real pressure change.
+    """
+    xb, xw = v[bg_slice], v[win_slice]
+    if len(xb) < 64 or len(xw) < 64:
+        return []
+    n = int(min(cfg.psd_nperseg, 2 ** int(np.floor(np.log2(min(len(xb), len(xw)))))))
+    if n < 32:
+        return []
+    fb, Pb = welch(xb - xb.mean(), fs=fs, nperseg=n)
+    fw, Pw = welch(xw - xw.mean(), fs=fs, nperseg=n)
+    if not np.allclose(fb, fw):
+        return []
+    floor = np.median(Pb[Pb > 0]) if np.any(Pb > 0) else 1e-30
+    ratio = Pw / np.maximum(Pb, floor * 1e-3)
+    pk, _ = find_peaks(ratio, prominence=cfg.resonance_ratio)
+    pk = pk[(fb[pk] > 0) & (ratio[pk] >= cfg.resonance_ratio)]
+    if not len(pk):
+        return []
+    order = pk[np.argsort(Pw[pk])[::-1]][:top]
+    return [{"freq_Hz": float(fb[i]),
+             "event_over_background": float(ratio[i]),
+             "event_asd_V_per_rtHz": float(np.sqrt(Pw[i]))}
+            for i in sorted(order, key=lambda i: fb[i])]
+
+
+# ============================================================================
+# Region resolution (CLI / interactive / auto)
+# ============================================================================
+def _time_to_slice(t, region):
+    if region is None:
+        return slice(0, len(t))
+    a, b = float(min(region)), float(max(region))
+    i0 = int(np.searchsorted(t, a, side="left"))
+    i1 = int(np.searchsorted(t, b, side="right"))
+    i0 = max(0, min(i0, len(t) - 1))
+    i1 = max(i0 + 1, min(i1, len(t)))
+    return slice(i0, i1)
+
+
+def select_regions_interactive(rec: Recording, bg_init=None, win_init=None):
+    """Let the user drag out the BACKGROUND and ANALYSIS regions on the plot.
+
+    Controls:  drag = set current region,  Enter/n = next stage,
+               r = reset current,  a = accept & run,  escape = cancel.
+    Returns (background, window) as (t0, t1) tuples or None.
+    """
+    t = rec.t
+    chans = rec.channels
+    state = {"stage": 0, "bg": bg_init, "win": win_init, "cancel": False}
+    stage_names = ["BACKGROUND (quiet region -> defines baseline & noise)",
+                   "ANALYSIS WINDOW (time frame to analyze, all channels)"]
+
+    fig, axes = plt.subplots(len(chans), 1, figsize=(13, 3.0 * len(chans) + 1.2),
+                             sharex=True, squeeze=False)
+    axes = axes[:, 0]
+    step = max(1, len(t) // 200000)
+    for ax, ch in zip(axes, chans):
+        ax.plot(t[::step], ch.v[::step], lw=0.5)
+        ax.set_ylabel(f"{ch.name} [{ch.unit}]")
+        ax.grid(alpha=0.25)
+    axes[-1].set_xlabel("time [s]")
+
+    shading = {"bg": [], "win": []}
+
+    def redraw():
+        for key in ("bg", "win"):
+            for artist in shading[key]:
+                artist.remove()
+            shading[key] = []
+        for key, color in (("bg", "tab:blue"), ("win", "tab:green")):
+            reg = state[key]
+            if reg:
+                for ax in axes:
+                    shading[key].append(
+                        ax.axvspan(min(reg), max(reg), color=color, alpha=0.20))
+        bg_txt = f"[{state['bg'][0]:.4f}, {state['bg'][1]:.4f}] s" if state["bg"] else "not set"
+        win_txt = f"[{state['win'][0]:.4f}, {state['win'][1]:.4f}] s" if state["win"] else "whole record"
+        fig.suptitle(
+            f"STAGE {state['stage'] + 1}/2 -- drag to select {stage_names[state['stage']]}\n"
+            f"background (blue): {bg_txt}      analysis window (green): {win_txt}\n"
+            f"[Enter/n] next stage   [r] reset this stage   [a] accept & run   [Esc] cancel",
+            fontsize=9)
+        fig.canvas.draw_idle()
+
+    def on_select(xmin, xmax):
+        if xmax - xmin <= 0:
+            return
+        state["bg" if state["stage"] == 0 else "win"] = (float(xmin), float(xmax))
+        redraw()
+
+    selectors = [
+        SpanSelector(ax, on_select, "horizontal", useblit=True,
+                     props=dict(alpha=0.3, facecolor="tab:orange"),
+                     interactive=True, drag_from_anywhere=True)
+        for ax in axes
+    ]
+
+    def on_key(event):
+        if event.key in ("enter", "n"):
+            state["stage"] = (state["stage"] + 1) % 2
+            redraw()
+        elif event.key == "r":
+            state["bg" if state["stage"] == 0 else "win"] = None
+            redraw()
+        elif event.key == "a":
+            plt.close(fig)
+        elif event.key == "escape":
+            state["cancel"] = True
+            plt.close(fig)
+
+    fig.canvas.mpl_connect("key_press_event", on_key)
+    redraw()
+    fig.tight_layout(rect=(0, 0, 1, 0.90))
+    print("\n  Interactive region selection: drag on the plot.")
+    print("  [Enter/n] switch between background/analysis   [r] reset   "
+          "[a] accept & run   [Esc] cancel")
+    plt.show()
+    _ = selectors  # keep selectors alive until the window closes
+
+    if state["cancel"]:
+        sys.exit("  Cancelled by user.")
+    return state["bg"], state["win"]
+
+
+# ============================================================================
+# Event detection
+# ============================================================================
+def energy_envelope(dev, win_samples):
+    win_samples = max(1, int(win_samples))
+    # Clamp at zero before the sqrt. uniform_filter1d uses a running sum, so on
+    # near-constant input it can return values like -5e-20 even though every input
+    # sample is non-negative. sqrt() would turn those into NaN, and a single NaN
+    # inside the background region makes the median (hence every sigma threshold)
+    # NaN, which silently suppresses ALL event detection.
+    ms = uniform_filter1d(dev * dev, size=win_samples, mode="nearest")
+    return np.sqrt(np.maximum(ms, 0.0))
+
+
+def coherent_background_lines(dev, fs, bg_slice, cfg: Config, protect_hz=None,
+                              shortest_event_s=None):
+    """Narrow spectral lines that the QUIET background already contains.
+
+    These are coherent interference (gauge electronics, pumps, mains harmonics) --
+    always present, independent of any pressure event. Returns (lines, skipped),
+    where `skipped` are lines suppressed because they sit too close to the event's
+    own oscillation frequency and notching them would delete real physics.
+    """
+    seg = dev[bg_slice]
+    if len(seg) < 256:
+        return [], []
+    f, P = welch(seg, fs=fs, nperseg=int(min(len(seg), 8192)))
+    if len(f) < 8:
+        return [], []
+    med = float(np.median(P))
+    f0 = float(f[int(np.argmax(P[1:])) + 1])
+    if f0 <= 0:
+        return [], []
+    # A line slower than a couple of cycles per event lives on the same timescale as
+    # the event itself, so notching it would remove the response, not the interference.
+    f_min = (cfg.notch_min_cycles / shortest_event_s
+             if shortest_event_s and shortest_event_s > 0 else 0.0)
+
+    lines, skipped = [], []
+    for h in range(1, cfg.notch_harmonics + 1):
+        fc = f0 * h
+        if fc >= 0.45 * fs:
+            break
+        i = int(np.argmin(np.abs(f - fc)))
+        if med > 0 and P[i] < cfg.notch_min_power_ratio * med:
+            continue                                   # no real line at this harmonic
+        if fc < f_min:
+            skipped.append(fc)
+            continue
+        if (protect_hz and protect_hz > 0
+                and abs(fc - protect_hz) / protect_hz < cfg.notch_protect_frac):
+            skipped.append(fc)
+            continue
+        lines.append(fc)
+    return lines, skipped
+
+
+def deripple(dev, fs, lines, cfg: Config):
+    """Notch out each coherent background line. Zero-phase, so timing is preserved."""
+    out = np.asarray(dev, dtype=float).copy()
+    for fc in lines:
+        w0 = fc / (fs / 2.0)
+        if not (0 < w0 < 1):
+            continue
+        try:
+            b, a = iirnotch(w0, Q=cfg.notch_q)
+            out = filtfilt(b, a, out)
+        except Exception:
+            continue
+    return out
+
+
+def _turning_points(x, prom):
+    sm = savgol_filter(x, min(len(x) - (1 - len(x) % 2), 13), 3) if len(x) > 15 else x
+    pk, _ = find_peaks(sm, prominence=prom)
+    tr, _ = find_peaks(-sm, prominence=prom)
+    return int(len(pk) + len(tr))
+
+
+def normalized_response(rec: Recording, cfg: Config, bg_slice, per_ch_results,
+                        per_ch_arrays):
+    """Background-normalized ("de-rippled") response, for fair sensor-to-sensor
+    comparison.
+
+    Two different things are done here, because they answer different questions:
+
+    1. COHERENT SUBTRACTION. The background's narrow spectral lines are notched out
+       of the whole record. Averaging the background in TIME would accomplish
+       nothing -- a zero-mean ripple averages to zero, so subtracting its mean only
+       re-centres the trace, which baseline removal already did. What can be
+       subtracted is the ripple's *coherent structure*, i.e. its spectral lines.
+
+    2. POWER SUBTRACTION. Noise does not subtract from an amplitude, it subtracts
+       from a VARIANCE (uncorrelated contributions add in power). So the noise-free
+       response magnitude is sqrt(var_event - var_background), reported as
+       excess_rms -- this is the statistically correct "signal minus noise".
+
+    Also reported is osc_ratio: the oscillation amplitude during the event divided by
+    the same measure in the background. ~1 means the wiggling is just the background
+    showing through, NOT a response to the shock.
+    """
+    rows = []
+    for ch in rec.channels:
+        results = per_ch_results.get(ch.name, [])
+        dev = ch.v - ch.baseline
+
+        # Protect the event's own ringing frequency from being notched away.
+        prot = None
+        fr = [R["ring_freq_Hz"] for R in results
+              if R.get("oscillatory") and np.isfinite(R.get("ring_freq_Hz", np.nan))]
+        if fr:
+            prot = float(np.median(fr))
+
+        bgr = dev[bg_slice]
+        var_bg = float(np.var(bgr)) if len(bgr) else np.nan
+        sig_raw = ch.sigma
+
+        def _bsig(x):
+            s = x[bg_slice]
+            return float(1.4826 * np.median(np.abs(s - np.median(s)))) if len(s) else np.inf
+
+        # Notching is decided PER EVENT: which lines are safe to remove depends on that
+        # event's own duration, so one short event must not block de-rippling a long one.
+        # Results are cached because the same line set usually applies to several events.
+        cache = {}
+
+        def _clean_for(lineset):
+            key = tuple(round(float(x), 3) for x in lineset)
+            if key not in cache:
+                cur = dev.copy()
+                cs = _bsig(cur)
+                kept, rej = [], []
+                for fc in lineset:
+                    trial = deripple(cur, rec.fs, [fc], cfg)
+                    ns = _bsig(trial)
+                    # Accept only if the background actually gets quieter. A notch that
+                    # raises sigma is removing signal or ringing, not interference --
+                    # an empirical backstop behind the frequency-domain rules.
+                    if ns < cs * 0.98:
+                        cur, cs = trial, ns
+                        kept.append(fc)
+                    else:
+                        rej.append(fc)
+                cache[key] = (cur, kept, rej, cs)
+            return cache[key]
+
+        print(f"\n  --- background-normalized response: channel '{ch.name}' ---")
+        print(f"    raw background sigma                  {sig_raw*1e3:.3f} m{ch.unit}")
+
+        for R, A in zip(results, per_ch_arrays.get(ch.name, [])):
+            s0, s1 = A["span"]
+            dur_s = (R["event_duration_ms"] / 1e3
+                     if np.isfinite(R.get("event_duration_ms", np.nan))
+                     and R["event_duration_ms"] > 0 else None)
+            prot_e = (R["ring_freq_Hz"] if R.get("oscillatory")
+                      and np.isfinite(R.get("ring_freq_Hz", np.nan)) else prot)
+            cand, skipped = coherent_background_lines(dev, rec.fs, bg_slice, cfg,
+                                                      prot_e, dur_s)
+            clean, lines, rejected, sig_clean = _clean_for(cand)
+            bgc = clean[bg_slice]
+            var_removed = (100.0 * (1 - np.var(bgc) / var_bg)
+                           if len(bgr) and var_bg > 0 else 0.0)
+
+            evr, evc = dev[s0:s1 + 1], clean[s0:s1 + 1]
+            pk_raw = float(np.abs(evr).max())
+            pk_cln = float(np.abs(evc).max())
+            excess = float(np.sqrt(max(0.0, np.var(evr) - var_bg))) if np.isfinite(var_bg) else np.nan
+            osc = (float(np.std(evr) / np.std(bgr)) if len(bgr) and np.std(bgr) > 0 else np.nan)
+            # Count turning points against the SAME absolute prominence in both traces.
+            # Using each trace's own sigma would move the goalpost: the de-rippled trace
+            # has a smaller sigma, so it would start counting finer wiggles and the
+            # "is it calmer?" comparison would be meaningless.
+            tp_prom = 0.5 * sig_raw
+            tp_raw = _turning_points(evr, tp_prom) if sig_raw > 0 else np.nan
+            tp_cln = _turning_points(evc, tp_prom) if sig_raw > 0 else np.nan
+            print(f"    event {R['event']}  (duration {R['event_duration_ms']:.0f} ms)")
+            print(f"       lines removed   "
+                  f"{', '.join(f'{x:.1f}' for x in lines) if lines else 'none'}"
+                  + (f"   |  protected: {', '.join(f'{x:.1f}' for x in skipped)} Hz"
+                     if skipped else "")
+                  + (f"   |  rejected: {', '.join(f'{x:.1f}' for x in rejected)} Hz"
+                     if rejected else ""))
+            print(f"       background variance removed {var_removed:5.1f} %   "
+                  f"sigma {sig_raw*1e3:.3f} -> {sig_clean*1e3:.3f} m{ch.unit}")
+            row = {
+                "channel": ch.name, "event": R["event"], "unit": ch.unit,
+                "t_peak_s": R["t_peak_s"],
+                "peak_raw_mV": pk_raw * 1e3,
+                "peak_normalized_mV": pk_cln * 1e3,
+                "peak_change_pct": 100.0 * (pk_cln - pk_raw) / pk_raw if pk_raw else np.nan,
+                "snr_raw": pk_raw / sig_raw if sig_raw > 0 else np.nan,
+                "snr_normalized": pk_cln / sig_clean if sig_clean and sig_clean > 0 else np.nan,
+                "excess_rms_mV": excess * 1e3,
+                "osc_ratio_event_over_bg": osc,
+                "turning_pts_raw": tp_raw,
+                "turning_pts_normalized": tp_cln,
+                "bg_var_removed_pct": var_removed,
+                "bg_sigma_raw_mV": sig_raw * 1e3,
+                "bg_sigma_normalized_mV": sig_clean * 1e3,
+                "lines_removed_Hz": ";".join(f"{x:.1f}" for x in lines),
+                "lines_protected_Hz": ";".join(f"{x:.1f}" for x in skipped),
+            }
+            rows.append(row)
+            print(f"       peak {pk_raw*1e3:8.3f} -> {pk_cln*1e3:8.3f} m{ch.unit} "
+                  f"({row['peak_change_pct']:+.0f}%)   "
+                  f"SNR {row['snr_raw']:6.1f} -> {row['snr_normalized']:6.1f}")
+            print(f"       excess RMS {excess*1e3:8.3f} m{ch.unit}   "
+                  f"turning pts {tp_raw} -> {tp_cln}   "
+                  f"osc(evt)/osc(bg) {osc:.2f}"
+                  + ("   <-- oscillation is just the background showing through"
+                     if np.isfinite(osc) and osc < 1.3 else ""))
+            R["norm_peak_mV"] = row["peak_normalized_mV"]
+            R["norm_snr"] = row["snr_normalized"]
+            R["excess_rms_mV"] = row["excess_rms_mV"]
+            R["osc_ratio_event_over_bg"] = osc
+            R["_norm_trace"] = (A["span"], clean)
+    return rows
+
+
+def plot_normalized(rec: Recording, per_ch_results, outdir):
+    """Raw vs background-normalized event traces, one row per event, shared per figure."""
+    made = []
+    for ch in rec.channels:
+        items = [(R, R["_norm_trace"]) for R in per_ch_results.get(ch.name, [])
+                 if "_norm_trace" in R]
+        if not items:
+            continue
+        fig, axes = plt.subplots(len(items), 1, figsize=(11, 2.7 * len(items)),
+                                 squeeze=False)
+        for ax, (R, (span, clean)) in zip(axes[:, 0], items):
+            s0, s1 = span
+            tt = (rec.t[s0:s1 + 1] - rec.t[s0]) * 1e3
+            ax.plot(tt, (ch.v[s0:s1 + 1] - ch.baseline) * 1e3, lw=0.6, color="0.6",
+                    label=f"raw  (peak {R['peak_dev_mV']:+.1f} m{ch.unit}, "
+                          f"SNR {R['peak_sigma']:.1f})")
+            ax.plot(tt, clean[s0:s1 + 1] * 1e3, lw=0.9, color="#1f77b4",
+                    label=f"normalized  (peak {R.get('norm_peak_mV', np.nan):+.1f} "
+                          f"m{ch.unit}, SNR {R.get('norm_snr', np.nan):.1f})")
+            ax.axhline(0, color="k", ls="--", lw=0.7)
+            ax.set_ylabel(f"deviation [m{ch.unit}]")
+            ax.set_title(f"'{ch.name}'  event {R['event']}   "
+                         f"osc(event)/osc(background) = "
+                         f"{R.get('osc_ratio_event_over_bg', np.nan):.2f}", fontsize=9)
+            ax.legend(fontsize=7, loc="upper right")
+            ax.grid(alpha=0.25)
+        axes[-1, 0].set_xlabel("time since event window start [ms]")
+        fig.tight_layout()
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", ch.name)
+        p = os.path.join(outdir, f"normalized_{safe}.png")
+        fig.savefig(p, dpi=130)
+        plt.close(fig)
+        made.append(p)
+    return made
+
+
+def _clipped_extreme(x, k=4.0, iters=8, keep_min=100):
+    """Largest value of x after iteratively rejecting outliers.
+
+    Estimates "how far the BACKGROUND alone reaches" without a clean background
+    sample: real events are rejected as outliers, and what remains is background.
+    """
+    keep = np.ones(len(x), dtype=bool)
+    for _ in range(iters):
+        med = np.median(x[keep])
+        mad = 1.4826 * np.median(np.abs(x[keep] - med))
+        if mad <= 0:
+            break
+        nk = np.abs(x - med) < k * mad
+        if nk.sum() == keep.sum() or nk.sum() < keep_min:
+            break
+        keep = nk
+    return float(x[keep].max()) if keep.any() else float(x.max())
+
+
+def detect_events_lowfreq(dev, dt, fs, sigma, cfg: Config, limit: slice, bg_mask=None):
+    """Second detection pass: multi-scale local-MEAN ("mean shift") detector.
+
+    Finds events that are obvious to the eye but small in amplitude terms because
+    the background is a coherent ripple rather than random noise. At each scale the
+    signal is averaged over a window: the ripple cancels, a real excursion does not.
+
+    Each scale is thresholded in units of ITS OWN robust spread, above the extreme
+    the background actually reaches at that scale -- a fixed sigma multiple is not
+    safe, because a long moving average of a colored background has heavy,
+    non-Gaussian tails (measured at ~13 sigma on real data).
+
+    Returns a list of (start, end, lf_sigma) with lf_sigma the peak significance.
+    """
+    n = len(dev)
+    found = []
+    for W in cfg.lf_scales_ms:
+        w = max(1, int(round(W * 1e-3 * fs)))
+        if w >= n // 4:            # window too long to mean anything on this record
+            continue
+        lf = uniform_filter1d(dev, size=w, mode="nearest")
+        # The moving average is only fully supported away from the record ends;
+        # inside w/2 of either edge it is biased by edge padding and must be ignored,
+        # otherwise every long scale reports a spurious event at t=0 and t=end.
+        h = w // 2
+        valid = np.zeros(n, dtype=bool)
+        valid[h:n - h] = True
+        valid[:limit.start] = False
+        valid[limit.stop:] = False
+        if valid.sum() < 100:
+            continue
+        ref = lf[valid & bg_mask] if (bg_mask is not None
+                                      and (valid & bg_mask).sum() > 100) else lf[valid]
+        b0 = float(np.median(ref))
+        s0 = float(1.4826 * np.median(np.abs(ref - b0)))
+        if s0 <= 0:
+            continue
+        sg = np.abs(lf - b0) / s0
+        # Background extreme: prefer an explicit background region, but only if it is
+        # a decent fraction of the record -- a short window badly underestimates the
+        # tail of a wandering statistic (2 s of a 9.5 s record read 2.2 vs 16.3 sigma).
+        bgx = None
+        if bg_mask is not None:
+            bm = valid & bg_mask
+            if bm.sum() > 100 and bm.sum() >= 0.25 * valid.sum():
+                bgx = float(sg[bm].max())
+        if bgx is None:
+            bgx = _clipped_extreme(sg[valid])
+        thr = max(bgx * cfg.lf_margin, cfg.lf_floor_sigma)
+
+        hi = (sg > thr) & valid
+        lo = (sg > thr * 0.5) & valid
+        if not hi.any():
+            continue
+        i = 0
+        raw = []
+        while i < n:
+            if hi[i]:
+                s = i
+                while s > 0 and lo[s - 1]:
+                    s -= 1
+                e = i
+                while e < n - 1 and lo[e + 1]:
+                    e += 1
+                raw.append([s, e])
+                i = e + 1
+            else:
+                i += 1
+        gap = int(round(cfg.merge_gap_ms * 1e-3 / dt))
+        merged = [raw[0]]
+        for s, e in raw[1:]:
+            if s - merged[-1][1] <= gap:
+                merged[-1][1] = e
+            else:
+                merged.append([s, e])
+        for s, e in merged:
+            found.append((s, e, float(sg[s:e + 1].max())))
+
+    if not found:
+        return []
+
+    # Union across scales, keeping the highest significance seen for each event.
+    found.sort()
+    out = [list(found[0])]
+    join = int(round(50e-3 / dt))
+    for s, e, g in found[1:]:
+        if s <= out[-1][1] + join:
+            out[-1][1] = max(out[-1][1], e)
+            out[-1][2] = max(out[-1][2], g)
+        else:
+            out.append([s, e, g])
+
+    # Require a real amplitude too. Slow wander of a colored background can be very
+    # significant in the averaged statistic while never actually leaving the noise
+    # band; demanding both gates removes it (measured: artifacts 2.4 sigma, genuine
+    # ripple-buried spikes 3.1 sigma).
+    pad = int(round(cfg.pad_ms * 1e-3 / dt))
+    kept = []
+    for s, e, g in out:
+        if sigma > 0 and np.abs(dev[s:e + 1]).max() / sigma < cfg.lf_min_raw_sigma:
+            continue
+        kept.append((max(limit.start, s - pad), min(limit.stop - 1, e + pad), g))
+    return kept
+
+
+def detect_events(env, dt, base_env, sigma_env, cfg: Config, limit: slice):
+    """Hysteresis threshold on the energy envelope, restricted to `limit`."""
+    sigma_env = max(sigma_env, 1e-12)
+    hi = base_env + cfg.detect_hi_sigma * sigma_env
+    lo = base_env + cfg.detect_lo_sigma * sigma_env
+    above_hi, above_lo = env > hi, env > lo
+
+    lo_i, hi_i = limit.start, limit.stop - 1
+    events, i = [], lo_i
+    while i <= hi_i:
+        if above_hi[i]:
+            s = i
+            while s > lo_i and above_lo[s - 1]:
+                s -= 1
+            e = i
+            while e < hi_i and above_lo[e + 1]:
+                e += 1
+            events.append([s, e])
+            i = e + 1
+        else:
+            i += 1
+    if not events:
+        return []
+
+    merge_gap = int(round(cfg.merge_gap_ms * 1e-3 / dt))
+    merged = [events[0]]
+    for s, e in events[1:]:
+        if s - merged[-1][1] <= merge_gap:
+            merged[-1][1] = e
+        else:
+            merged.append([s, e])
+
+    pad = int(round(cfg.pad_ms * 1e-3 / dt))
+    min_len = int(round(cfg.min_event_ms * 1e-3 / dt))
+    out = []
+    for s, e in merged:
+        if (e - s) < min_len:
+            continue
+        out.append((max(lo_i, s - pad), min(hi_i, e + pad)))
+    return out
+
+
+# ============================================================================
+# Per-event metric helpers
+# ============================================================================
+def _crossing_time(t, y, level, i_from, direction):
+    """Linearly interpolated time at which y crosses `level`, searching from i_from."""
+    i, n = i_from, len(y)
+    if direction > 0:
+        while i < n - 1 and y[i] >= level:
+            i += 1
+        if i >= n - 1:
+            return np.nan
+        i0, i1 = i - 1, i
+    else:
+        while i > 0 and y[i] >= level:
+            i -= 1
+        if i <= 0:
+            return np.nan
+        i0, i1 = i, i + 1
+    y0, y1 = y[i0], y[i1]
+    if y1 == y0:
+        return t[i0]
+    return t[i0] + (level - y0) / (y1 - y0) * (t[i1] - t[i0])
+
+
+def _fit_decay(t_env, a_env):
+    """Fit A*exp(-(t-t0)/tau)+C to a ring-down envelope."""
+    if len(t_env) < 5:
+        return np.nan, np.nan, np.nan
+    tt = t_env - t_env[0]
+    p0 = [max(a_env[0] - a_env[-1], 1e-9), max((tt[-1] - tt[0]) / 3.0, 1e-6), a_env[-1]]
+
+    def model(x, A, tau, C):
+        return A * np.exp(-x / tau) + C
+
+    try:
+        popt, _ = curve_fit(model, tt, a_env, p0=p0, maxfev=10000,
+                            bounds=([0, 1e-9, -np.inf], [np.inf, np.inf, np.inf]))
+        return float(popt[1]), float(popt[0]), float(popt[2])
+    except Exception:
+        return np.nan, np.nan, np.nan
+
+
+# ============================================================================
+# Per-event analysis
+# ============================================================================
+def analyze_event(idx, t, v, span, ch: Channel, cfg: Config, dt):
+    """Compute the full metric set for one event window of one channel."""
+    baseline, sigma = ch.baseline, ch.sigma
+    i0, i1 = span
+    tt, vv = t[i0:i1 + 1], v[i0:i1 + 1]
+    dev = vv - baseline
+    adev = np.abs(dev)
+    n = len(vv)
+
+    R = {"channel": ch.name, "event": idx + 1, "unit": ch.unit}
+
+    # ---- dominant polarity; analyze in that direction ----
+    pos_peak, neg_peak = float(dev.max()), float(dev.min())
+    sign = 1.0 if pos_peak >= -neg_peak else -1.0
+    sdev = dev * sign
+    R["dominant_polarity"] = "positive" if sign > 0 else "negative"
+
+    k_peak = int(np.argmax(sdev))
+    R["t_peak_s"] = float(tt[k_peak])
+    R["v_peak_V"] = float(vv[k_peak])
+    R["peak_dev_V"] = float(dev[k_peak])
+    R["peak_dev_mV"] = float(dev[k_peak] * 1e3)
+    R["peak_sigma"] = float(abs(dev[k_peak]) / sigma) if sigma else np.nan
+
+    R["v_max_V"], R["v_min_V"] = float(vv.max()), float(vv.min())
+    R["peak_to_peak_V"] = float(vv.max() - vv.min())
+    R["max_above_baseline_mV"] = pos_peak * 1e3
+    R["max_below_baseline_mV"] = neg_peak * 1e3
+    R["bipolar"] = bool(pos_peak > cfg.detect_lo_sigma * sigma and
+                        (-neg_peak) > cfg.detect_lo_sigma * sigma)
+
+    # ---- energy envelope, durations ----
+    env_win = max(1, int(round(cfg.env_window_ms * 1e-3 / dt)))
+    env = energy_envelope(dev, env_win)
+    k_env = int(np.argmax(env))
+
+    thr = cfg.above_thr_sigma * sigma
+    above = adev > thr
+    if above.any():
+        f_i = int(np.argmax(above))
+        l_i = int(len(above) - 1 - np.argmax(above[::-1]))
+        t_first = _crossing_time(tt, adev, thr, f_i, -1)
+        t_last = _crossing_time(tt, adev, thr, l_i, +1)
+        if not np.isfinite(t_first):
+            t_first = tt[f_i]
+        if not np.isfinite(t_last):
+            t_last = tt[l_i]
+    else:
+        f_i, l_i = 0, n - 1
+        t_first, t_last = tt[0], tt[-1]
+    R[f"duration_above_{cfg.above_thr_sigma:.0f}sigma_ms"] = float((t_last - t_first) * 1e3)
+    R["t_onset_s"], R["t_end_s"] = float(t_first), float(t_last)
+    R["event_duration_ms"] = float((t_last - t_first) * 1e3)
+
+    half = env[k_env] / 2.0
+    t_lh = _crossing_time(tt, env, half, k_env, -1)
+    t_rh = _crossing_time(tt, env, half, k_env, +1)
+    R["envelope_fwhm_ms"] = float((t_rh - t_lh) * 1e3) if np.isfinite(t_lh) and np.isfinite(t_rh) else np.nan
+
+    settle_level = cfg.settle_sigma * sigma
+    settled = None
+    for j in range(k_peak, n):
+        if np.all(adev[j:] < settle_level):
+            settled = j
+            break
+    R["settling_time_ms"] = float((tt[settled] - tt[k_peak]) * 1e3) if settled is not None else np.nan
+    R["t_settled_s"] = float(tt[settled]) if settled is not None else np.nan
+
+    # ---- post-event residual level (transient vs sustained change) ----
+    post_n = max(1, int(round(cfg.post_window_ms * 1e-3 / dt)))
+    ref = (i0 + settled) if settled is not None else i1
+    ps, pe = min(ref, len(v) - 1), min(ref + post_n, len(v))
+    post = float(np.mean(v[ps:pe]) - baseline) if pe > ps else np.nan
+    R["post_event_offset_mV"] = post * 1e3 if np.isfinite(post) else np.nan
+    R["post_event_offset_sigma"] = abs(post) / sigma if np.isfinite(post) and sigma else np.nan
+    R["returns_to_baseline"] = bool(np.isfinite(post) and abs(post) < cfg.settle_sigma * sigma)
+
+    # ---- integrals ----
+    R["impulse_signed_Vs"] = float(np.trapezoid(dev, tt))
+    R["impulse_abs_Vs"] = float(np.trapezoid(adev, tt))
+    R["energy_V2s"] = float(np.trapezoid(dev * dev, tt))
+    R["rms_dev_V"] = float(np.sqrt(np.mean(dev * dev)))
+    R["net_to_abs_ratio"] = float(abs(R["impulse_signed_Vs"]) / R["impulse_abs_Vs"]) \
+        if R["impulse_abs_Vs"] else np.nan
+    R["crest_factor"] = float(np.max(adev) / R["rms_dev_V"]) if R["rms_dev_V"] else np.nan
+    R["skewness"] = float(skew(dev))
+    R["kurtosis"] = float(kurtosis(dev))
+
+    # ---- ringing peaks ----
+    prom = cfg.peak_prominence_sigma * sigma
+    dist = max(1, int(round(cfg.peak_min_distance_ms * 1e-3 / dt)))
+    pk, props = find_peaks(sdev, prominence=prom, distance=dist)
+    peaks_info = []
+    if len(pk):
+        widths, _, _, _ = peak_widths(sdev, pk, rel_height=0.5)
+        for m, p in enumerate(pk):
+            peaks_info.append({
+                "channel": ch.name, "event": idx + 1, "peak_index": m + 1,
+                "t_s": float(tt[p]), "v_V": float(vv[p]),
+                "dev_mV": float(dev[p] * 1e3),
+                "prominence_mV": float(props["prominences"][m] * 1e3),
+                "fwhm_ms": float(widths[m] * dt * 1e3),
+            })
+    R["n_ringing_peaks"] = int(len(pk))
+    if len(pk) >= 2:
+        per = float(np.median(np.diff(tt[pk])))
+        R["ring_period_ms"] = per * 1e3
+        R["ring_freq_Hz"] = 1.0 / per if per else np.nan
+    else:
+        R["ring_period_ms"] = R["ring_freq_Hz"] = np.nan
+
+    # How deeply does the signal actually oscillate, relative to its own peak?
+    # A true mechanical ring-down swings by a large fraction of its amplitude;
+    # small wiggles riding on a smooth pressure pulse give a tiny depth. This
+    # decides whether the ring-down metrics (tau, zeta, Q) are meaningful at all.
+    if len(pk):
+        R["ring_modulation_depth"] = float(np.median(props["prominences"]) /
+                                           abs(dev[k_peak])) if dev[k_peak] else np.nan
+    else:
+        R["ring_modulation_depth"] = np.nan
+
+    # ---- ring-down decay fit -> tau, zeta, Q ----
+    a_env = uniform_filter1d(np.abs(hilbert(dev)), size=env_win, mode="nearest")
+    tau, A_fit, C_fit = _fit_decay(tt[k_env:], a_env[k_env:])
+    R["decay_tau_ms"] = tau * 1e3 if np.isfinite(tau) else np.nan
+    if np.isfinite(tau) and np.isfinite(R["ring_freq_Hz"]):
+        wd = 2 * np.pi * R["ring_freq_Hz"]
+        alpha = 1.0 / tau
+        w0 = np.hypot(wd, alpha)
+        zeta = alpha / w0
+        R["natural_freq_Hz"] = float(w0 / (2 * np.pi))
+        R["damping_ratio_zeta"] = float(zeta)
+        R["Q_factor"] = float(1.0 / (2 * zeta)) if zeta > 0 else np.nan
+    else:
+        R["natural_freq_Hz"] = R["damping_ratio_zeta"] = R["Q_factor"] = np.nan
+
+    # ---- rise / fall times ----
+    # Reference the FIRST prominent peak that reaches >=50% of the max amplitude
+    # (for an oscillatory ring-down the global max can be a late burst, which
+    # would otherwise inflate the rise time); fall time uses the LAST such peak.
+    big = [int(p) for p in pk if sdev[p] >= 0.5 * sdev[k_peak]] or [k_peak]
+    k_first, k_last = big[0], big[-1]
+    R["t_first_peak_s"] = float(tt[k_first])
+    t_r10 = _crossing_time(tt, adev, 0.1 * abs(dev[k_first]), k_first, -1)
+    t_r90 = _crossing_time(tt, adev, 0.9 * abs(dev[k_first]), k_first, -1)
+    R["rise_time_10_90_ms"] = float((t_r90 - t_r10) * 1e3) \
+        if np.isfinite(t_r10) and np.isfinite(t_r90) else np.nan
+    t_f90 = _crossing_time(tt, adev, 0.9 * abs(dev[k_last]), k_last, +1)
+    t_f10 = _crossing_time(tt, adev, 0.1 * abs(dev[k_last]), k_last, +1)
+    R["fall_time_90_10_ms"] = float((t_f10 - t_f90) * 1e3) \
+        if np.isfinite(t_f90) and np.isfinite(t_f10) else np.nan
+    R["rise_fall_asymmetry"] = (R["rise_time_10_90_ms"] / R["fall_time_90_10_ms"]
+                                if np.isfinite(R["rise_time_10_90_ms"])
+                                and np.isfinite(R["fall_time_90_10_ms"])
+                                and R["fall_time_90_10_ms"] else np.nan)
+
+    # ---- derivatives ----
+    def _odd_window(ms):
+        w = int(round(ms * 1e-3 / dt))
+        w = max(cfg.savgol_order + 2, w)
+        if w % 2 == 0:
+            w += 1
+        if w >= n:
+            w = n - 1 if (n - 1) % 2 else n - 2
+            w = max(cfg.savgol_order + 2, w)
+        return w
+
+    win = _odd_window(cfg.savgol_window_ms)
+    if win >= n:  # pathologically short event
+        smooth = vv.copy()
+        d1 = np.gradient(vv, dt)
+    else:
+        smooth = savgol_filter(vv, win, cfg.savgol_order)
+        d1 = savgol_filter(vv, win, cfg.savgol_order, deriv=1, delta=dt)
+    R["max_rising_slew_V_per_s"] = float(d1.max())
+    R["max_falling_slew_V_per_s"] = float(d1.min())
+    R["max_abs_slew_V_per_s"] = float(np.max(np.abs(d1)))
+
+    win2 = _odd_window(cfg.inflection_smooth_ms)
+    if win2 >= n:
+        smooth2, d1b, d2 = smooth, d1, np.gradient(d1, dt)
+    else:
+        smooth2 = savgol_filter(vv, win2, cfg.savgol_order)
+        d1b = savgol_filter(vv, win2, cfg.savgol_order, deriv=1, delta=dt)
+        d2 = savgol_filter(vv, win2, cfg.savgol_order, deriv=2, delta=dt)
+
+    # ---- ring-down extrema and the inflection points between them ----
+    core_lo, core_hi = f_i, l_i
+    ext_prom = cfg.extrema_prominence_sigma * sigma
+    maxima, _ = find_peaks(smooth2, prominence=ext_prom)
+    minima, _ = find_peaks(-smooth2, prominence=ext_prom)
+    keep = lambda a: a[(a >= core_lo) & (a <= core_hi)]
+    extrema = np.sort(np.concatenate([keep(maxima), keep(minima)])).astype(int)
+    R["n_ringing_extrema"] = int(len(extrema))
+
+    infl_t, infl_v = [], []
+    for a, b in zip(extrema[:-1], extrema[1:]):
+        k = a + int(np.argmax(np.abs(d1b[a:b + 1])))
+        infl_t.append(float(tt[k]))
+        infl_v.append(float(smooth2[k]))
+    R["n_inflection_points"] = int(len(infl_t))
+
+    if core_hi > core_lo:
+        seg = slice(core_lo, core_hi + 1)
+        k_up = core_lo + int(np.argmax(d1b[seg]))
+        k_dn = core_lo + int(np.argmin(d1b[seg]))
+        R["steepest_rise_t_s"] = float(tt[k_up])
+        R["steepest_rise_slope_V_per_s"] = float(d1b[k_up])
+        R["steepest_fall_t_s"] = float(tt[k_dn])
+        R["steepest_fall_slope_V_per_s"] = float(d1b[k_dn])
+    else:
+        R["steepest_rise_t_s"] = R["steepest_fall_t_s"] = np.nan
+        R["steepest_rise_slope_V_per_s"] = R["steepest_fall_slope_V_per_s"] = np.nan
+
+    # ---- is this genuinely an oscillatory ring-down? ----
+    # Only then are ring frequency / tau / zeta / Q physically meaningful. A
+    # smooth pressure pulse can still produce a few low-prominence "peaks", which
+    # would otherwise yield a nonsense frequency and an absurd Q.
+    depth = R["ring_modulation_depth"]
+    R["oscillatory"] = bool(R["bipolar"] or
+                            (R["n_ringing_extrema"] >= 4 and np.isfinite(depth)
+                             and depth > 0.15))
+
+    arrays = {"tt": tt, "vv": vv, "dev": dev, "smooth": smooth, "smooth2": smooth2,
+              "d1": d1, "d2": d2, "env": env, "analytic_env": a_env,
+              "pk": pk, "k_peak": k_peak, "k_env": k_env, "extrema": extrema,
+              "infl_t": np.array(infl_t), "infl_v": np.array(infl_v),
+              "tau": tau, "A_fit": A_fit, "C_fit": C_fit, "span": span,
+              "smooth_win_ms": win * dt * 1e3, "env_win_ms": env_win * dt * 1e3}
+    return R, peaks_info, arrays
+
+
+# ============================================================================
+# Cross-channel confirmation & comparison
+# ============================================================================
+def cross_channel_confirm(per_ch_results, cfg: Config):
+    """Flag, for each event, whether other channels saw an overlapping event.
+
+    A real pressure change is seen by every gauge on the manifold; a mechanical
+    artifact is typically gauge-specific. This is the strongest discriminator
+    available in a multi-gauge recording.
+    """
+    all_ev = [(name, R) for name, Rs in per_ch_results.items() for R in Rs]
+    for name, R in all_ev:
+        a0, a1 = R["t_onset_s"], R["t_end_s"]
+        seen = []
+        for other, R2 in all_ev:
+            if other == name:
+                continue
+            b0, b1 = R2["t_onset_s"], R2["t_end_s"]
+            inter = min(a1, b1) - max(a0, b0)
+            shorter = min(a1 - a0, b1 - b0)
+            if shorter > 0 and inter / shorter >= cfg.overlap_frac:
+                seen.append(other)
+        R["seen_by_other_channels"] = ";".join(sorted(set(seen)))
+        R["n_other_channels_confirming"] = len(set(seen))
+
+
+def compare_event_pair(t, chA: Channel, chB: Channel, RA, RB, dt, cfg: Config):
+    """Quantitative side-by-side comparison of the same event in two channels."""
+    C = {"event_A": RA["event"], "event_B": RB["event"],
+         "channel_A": chA.name, "channel_B": chB.name}
+
+    # common window spanning both events
+    t0 = min(RA["t_onset_s"], RB["t_onset_s"])
+    t1 = max(RA["t_end_s"], RB["t_end_s"])
+    sl = _time_to_slice(t, (t0, t1))
+    a = chA.v[sl] - chA.baseline
+    b = chB.v[sl] - chB.baseline
+    tt = t[sl]
+
+    C["t_window_start_s"], C["t_window_end_s"] = float(t0), float(t1)
+    C["peak_dev_A_mV"] = RA["peak_dev_mV"]
+    C["peak_dev_B_mV"] = RB["peak_dev_mV"]
+    C["amplitude_ratio_B_over_A"] = (RB["peak_dev_V"] / RA["peak_dev_V"]
+                                     if RA["peak_dev_V"] else np.nan)
+    C["peak_time_A_s"] = RA["t_peak_s"]
+    C["peak_time_B_s"] = RB["t_peak_s"]
+    C["peak_time_diff_ms"] = float((RB["t_peak_s"] - RA["t_peak_s"]) * 1e3)
+    C["onset_time_diff_ms"] = float((RB["t_onset_s"] - RA["t_onset_s"]) * 1e3)
+
+    # cross-correlation lag, normalized, with parabolic sub-sample refinement
+    an = (a - a.mean()) / (np.std(a) or 1.0)
+    bn = (b - b.mean()) / (np.std(b) or 1.0)
+    xc = correlate(bn, an, mode="full")
+    lags = correlation_lags(len(bn), len(an), mode="full")
+    m = int(np.argmax(xc))
+    lag = float(lags[m])
+    if 0 < m < len(xc) - 1:
+        y0, y1, y2 = xc[m - 1], xc[m], xc[m + 1]
+        den = (y0 - 2 * y1 + y2)
+        if den != 0:
+            lag += 0.5 * (y0 - y2) / den
+    C["xcorr_lag_ms"] = float(lag * dt * 1e3)   # >0 => B lags behind A
+    C["xcorr_max_normalized"] = float(xc[m] / max(len(an), 1))
+    C["shape_correlation"] = float(np.corrcoef(an, bn)[0, 1]) if len(an) > 2 else np.nan
+    C["leading_channel"] = (chA.name if C["xcorr_lag_ms"] > 0
+                            else chB.name if C["xcorr_lag_ms"] < 0 else "simultaneous")
+
+    for key, label in (("rise_time_10_90_ms", "rise_time"),
+                       ("fall_time_90_10_ms", "fall_time"),
+                       ("envelope_fwhm_ms", "fwhm"),
+                       ("decay_tau_ms", "decay_tau"),
+                       ("event_duration_ms", "duration"),
+                       ("max_abs_slew_V_per_s", "max_slew"),
+                       ("settling_time_ms", "settling")):
+        C[f"{label}_A"] = RA.get(key, np.nan)
+        C[f"{label}_B"] = RB.get(key, np.nan)
+    C["_arrays"] = {"tt": tt, "a": a, "b": b, "xc": xc, "lags": lags * dt}
+    return C
+
+
+# ============================================================================
+# Verdict
+# ============================================================================
+def verdict(R):
+    """Weighted heuristic: mechanical artifact vs real pressure change.
+
+    Cross-channel confirmation dominates: every gauge on the manifold sees a
+    real pressure change, while a shock artifact is usually gauge-specific.
+    Ringing/bipolarity argue for a mechanical ring-down; a sustained level shift
+    argues for a real change.
+    """
+    vib = real = 0
+    if R.get("n_other_channels_confirming", 0) > 0:
+        real += 3
+    if R.get("bipolar"):
+        vib += 1
+    # Ringing only counts as evidence when the event really oscillates: a smooth
+    # pressure pulse can show several shallow extrema that mean nothing.
+    if R.get("oscillatory", False):
+        if R.get("n_ringing_extrema", 0) >= 4:
+            vib += 1
+        if np.isfinite(R.get("Q_factor", np.nan)) and R["Q_factor"] > 1.5:
+            vib += 1
+    if not R.get("returns_to_baseline", True):
+        real += 2
+    if np.isfinite(R.get("net_to_abs_ratio", np.nan)) and R["net_to_abs_ratio"] < 0.4:
+        vib += 1
+    if vib >= real + 2:
+        return "MECHANICAL artifact / ring-down (false pressure spike)"
+    if real >= vib + 2:
+        return "REAL pressure change (confirmed / sustained)"
+    if vib > real:
+        return "probably mechanical artifact (weak evidence)"
+    if real > vib:
+        return "probably real pressure change (weak evidence)"
+    return "ambiguous -- inspect the plots"
+
+
+# ============================================================================
+# Reporting
+# ============================================================================
+def _row(label, value, fmt="{}"):
+    try:
+        print(f"    {label:<38}{fmt.format(value)}")
+    except (ValueError, TypeError):
+        print(f"    {label:<38}{value}")
+
+
+def print_background(ch: Channel, N: dict):
+    u = ch.unit
+    print(f"\n  --- background noise: channel '{ch.name}' "
+          f"[{N.get('t_start_s', float('nan')):.4f} .. {N.get('t_end_s', float('nan')):.4f} s, "
+          f"{N.get('n_samples', 0):,} samples] ---")
+    if N.get("n_samples", 0) < 8:
+        print("    (region too short for noise statistics)")
+        return
+    _row("baseline (mean)", N["mean_V"], "{:.6f} " + u)
+    _row("median", N["median_V"], "{:.6f} " + u)
+    _row("std dev", N["std_V"] * 1e3, "{:.4f} m" + u)
+    _row("MAD sigma (robust)", N["mad_sigma_V"] * 1e3, "{:.4f} m" + u)
+    _row("RMS noise (AC)", N["rms_ac_V"] * 1e3, "{:.4f} m" + u)
+    _row("peak-to-peak", N["peak_to_peak_V"] * 1e3, "{:.4f} m" + u)
+    _row("crest factor", N["crest_factor"], "{:.2f}")
+    if "drift_V_per_s" in N:
+        _row("drift", N["drift_V_per_s"] * 1e3, "{:.5f} m" + u + "/s")
+        _row("drift over region", N["drift_total_V"] * 1e3, "{:.5f} m" + u)
+    _row("skewness / kurtosis",
+         f"{N['skewness']:.3f} / {N['kurtosis']:.3f}", "{}")
+    if "quantization_step_V" in N:
+        _row("ADC quantization step", N["quantization_step_V"] * 1e6, "{:.2f} u" + u)
+        _row("RMS noise / quantization step", N["rms_noise_in_lsb"], "{:.2f} LSB")
+        if np.isfinite(N["rms_noise_in_lsb"]) and N["rms_noise_in_lsb"] < 1.0:
+            print("      -> quantization-limited (noise below 1 LSB)")
+    if "noise_asd_median_V_per_rtHz" in N:
+        _row("noise density (median)",
+             N["noise_asd_median_V_per_rtHz"] * 1e6, "{:.3f} u" + u + "/sqrt(Hz)")
+    if "noise_f50_Hz" in N:
+        _row("noise power: 50/90/99% below",
+             f"{N['noise_f50_Hz']:.1f} / {N['noise_f90_Hz']:.1f} / "
+             f"{N['noise_f99_Hz']:.1f} Hz", "{}")
+        _row("largest PSD bin", N["noise_largest_bin_Hz"], "{:.1f} Hz")
+    for j in (1, 2, 3):
+        f = N.get(f"noise_peak{j}_Hz", np.nan)
+        if np.isfinite(f):
+            _row(f"dominant noise line #{j}",
+                 f"{f:.1f} Hz  ({N[f'noise_peak{j}_V_per_rtHz']*1e6:.2f} u{u}/sqrt(Hz), "
+                 f"{N[f'noise_peak{j}_power_frac']*100:.1f}% of power)", "{}")
+    for k in sorted(k for k in N if k.startswith("allan_dev_")):
+        tau = k.replace("allan_dev_", "").replace("_V", "")
+        _row(f"Allan deviation @ {tau}", N[k] * 1e3, "{:.5f} m" + u)
+
+    # Flag non-white backgrounds. Then 'sigma' is largely a deterministic ripple
+    # amplitude rather than random noise, and Gaussian statistics do not apply --
+    # which matters because every detection threshold is expressed in sigma.
+    nyq = N.get("_nyquist_hz", np.nan)
+    f99 = N.get("noise_f99_Hz", np.nan)
+    if np.isfinite(f99) and np.isfinite(nyq) and nyq > 0 and f99 < 0.05 * nyq:
+        print(f"      -> background is strongly COLORED, not white: 99% of the noise "
+              f"power lies below")
+        print(f"         {f99:.1f} Hz out of a {nyq:,.0f} Hz Nyquist band, so sigma is "
+              f"dominated by a slow ripple.")
+    frac = N.get("noise_peak1_power_frac", np.nan)
+    if np.isfinite(frac) and frac >= 0.2:
+        print(f"      -> a discrete component near {N['noise_peak1_Hz']:.1f} Hz carries "
+              f"{frac*100:.0f}% of the noise power")
+        print(f"         (periodic, not random -- sigma is partly ripple amplitude).")
+
+    res = N.get("_resonances", [])
+    if res:
+        print("    excited resonances (in event window, absent from background):")
+        for r in res:
+            print(f"      {r['freq_Hz']:9.1f} Hz   "
+                  f"{r['event_over_background']:8.1f}x background   "
+                  f"{r['event_asd_V_per_rtHz'] * 1e6:9.2f} u{u}/sqrt(Hz)")
+
+
+def print_event(R, unit):
+    line = "=" * 74
+    print(f"\n{line}\n  CHANNEL '{R['channel']}'  --  EVENT {R['event']}\n{line}")
+    u = unit
+
+    print("  -- Timing / duration ------------------------------------------------")
+    _row("onset time", R["t_onset_s"], "{:.5f} s")
+    _row("first major peak", R.get("t_first_peak_s", np.nan), "{:.5f} s")
+    _row("max-amplitude peak time", R["t_peak_s"], "{:.5f} s")
+    _row("end time", R["t_end_s"], "{:.5f} s")
+    _row("event duration", R["event_duration_ms"], "{:.3f} ms")
+    _row("envelope FWHM", R["envelope_fwhm_ms"], "{:.3f} ms")
+    _row("settling time (peak->quiet)", R["settling_time_ms"], "{:.3f} ms")
+    if R.get("truncated_by_window"):
+        print("    NOTE: this event touches the analysis-window edge -- duration,")
+        print("    decay and settling are window-limited, not physical. Widen --window.")
+
+    print("  -- Intensity / amplitude --------------------------------------------")
+    _row("peak voltage", R["v_peak_V"], "{:.5f} " + u)
+    _row("peak deviation", R["peak_dev_mV"], "{:.3f} m" + u)
+    _row("peak amplitude (SNR)", R["peak_sigma"], "{:.1f} x sigma")
+    if np.isfinite(R.get("lf_sigma", np.nan)):
+        _row("ripple-suppressed significance", R["lf_sigma"], "{:.1f} x sigma")
+    _row("peak-to-peak swing", R["peak_to_peak_V"] * 1e3, "{:.3f} m" + u)
+    _row("RMS deviation", R["rms_dev_V"] * 1e3, "{:.3f} m" + u)
+    _row("crest factor", R["crest_factor"], "{:.2f}")
+    _row("impulse (net, signed)", R["impulse_signed_Vs"] * 1e3, "{:.5f} m" + u + "*s")
+    _row("impulse (absolute)", R["impulse_abs_Vs"] * 1e3, "{:.5f} m" + u + "*s")
+    _row("energy", R["energy_V2s"] * 1e6, "{:.4f} u" + u + "^2*s")
+
+    print("  -- Edge dynamics ----------------------------------------------------")
+    _row("rise time (10-90%)", R["rise_time_10_90_ms"], "{:.4f} ms")
+    _row("fall time (90-10%)", R["fall_time_90_10_ms"], "{:.4f} ms")
+    _row("rise/fall asymmetry", R["rise_fall_asymmetry"], "{:.2f}")
+    _row("max rising slew rate", R["max_rising_slew_V_per_s"], "{:.2f} " + u + "/s")
+    _row("max falling slew rate", R["max_falling_slew_V_per_s"], "{:.2f} " + u + "/s")
+
+    print("  -- Oscillation / ring-down ------------------------------------------")
+    _row("ringing peaks detected", R["n_ringing_peaks"], "{:d}")
+    _row("oscillation depth (of peak)", R.get("ring_modulation_depth", np.nan), "{:.3f}")
+    if R.get("oscillatory", True):
+        _row("ringing frequency", R["ring_freq_Hz"], "{:.2f} Hz")
+        _row("decay time constant tau", R["decay_tau_ms"], "{:.3f} ms")
+        _row("natural frequency", R["natural_freq_Hz"], "{:.2f} Hz")
+        _row("damping ratio zeta", R["damping_ratio_zeta"], "{:.4f}")
+        _row("quality factor Q", R["Q_factor"], "{:.2f}")
+    else:
+        print("    not an oscillatory ring-down (shallow modulation) -- ring frequency,")
+        print("    tau, zeta and Q are not physically meaningful here; see CSV for raw values.")
+        _row("envelope decay tau (shape only)", R["decay_tau_ms"], "{:.3f} ms")
+
+    print("  -- Curvature / shape ------------------------------------------------")
+    _row("ring-down extrema (max+min)", R["n_ringing_extrema"], "{:d}")
+    _row("inflection points", R["n_inflection_points"], "{:d}")
+    _row("steepest-rise inflection @", R["steepest_rise_t_s"], "{:.5f} s")
+    _row("steepest-fall inflection @", R["steepest_fall_t_s"], "{:.5f} s")
+    _row("skewness / kurtosis", f"{R['skewness']:.3f} / {R['kurtosis']:.3f}", "{}")
+
+    print("  -- Signature --------------------------------------------------------")
+    _row("dominant polarity", R["dominant_polarity"], "{}")
+    _row("max above / below baseline",
+         f"{R['max_above_baseline_mV']:+.3f} / {R['max_below_baseline_mV']:+.3f} m{u}", "{}")
+    _row("bipolar (rings +/-)", "YES" if R["bipolar"] else "no", "{}")
+    _row("net/abs impulse ratio", R["net_to_abs_ratio"], "{:.3f}")
+    _row("post-event offset", R["post_event_offset_mV"], "{:.4f} m" + u)
+    _row("returns to baseline",
+         "YES (transient)" if R["returns_to_baseline"] else "NO (sustained shift)", "{}")
+    if "n_other_channels_confirming" in R:
+        _row("also seen by",
+             R["seen_by_other_channels"] or "no other channel", "{}")
+    print(f"    {'--> assessment':<38}{verdict(R)}")
+
+
+def print_comparison(C):
+    print(f"\n  --- {C['channel_A']}  vs  {C['channel_B']}  "
+          f"(events {C['event_A']}/{C['event_B']}, "
+          f"{C['t_window_start_s']:.4f}..{C['t_window_end_s']:.4f} s) ---")
+    _row("peak time difference (B-A)", C["peak_time_diff_ms"], "{:+.4f} ms")
+    _row("onset time difference (B-A)", C["onset_time_diff_ms"], "{:+.4f} ms")
+    _row("cross-correlation lag (B-A)", C["xcorr_lag_ms"], "{:+.4f} ms")
+    _row("leading channel (by xcorr)", C["leading_channel"], "{}")
+    _row("shape correlation", C["shape_correlation"], "{:.4f}")
+    _row("amplitude ratio (B/A)", C["amplitude_ratio_B_over_A"], "{:.4f}")
+    for label, unit_s in (("rise_time", "ms"), ("fall_time", "ms"), ("fwhm", "ms"),
+                          ("decay_tau", "ms"), ("duration", "ms"),
+                          ("settling", "ms"), ("max_slew", "V/s")):
+        a, b = C.get(f"{label}_A", np.nan), C.get(f"{label}_B", np.nan)
+        _row(f"{label}  A / B", f"{a:.4f} / {b:.4f} {unit_s}", "{}")
+
+
+# ============================================================================
+# Plotting
+# ============================================================================
+def _shade_regions(ax, bg, win):
+    if bg:
+        ax.axvspan(min(bg), max(bg), color="tab:blue", alpha=0.15,
+                   label="background", zorder=0)
+    if win:
+        ax.axvspan(min(win), max(win), color="tab:green", alpha=0.10,
+                   label="analysis window", zorder=0)
+
+
+def plot_overview(rec, per_ch_results, bg, win, outdir):
+    chans = rec.channels
+    fig, axes = plt.subplots(len(chans), 1, figsize=(14, 3.0 * len(chans) + 0.8),
+                             sharex=True, squeeze=False)
+    axes = axes[:, 0]
+    step = max(1, len(rec.t) // 200000)
+    for ax, ch in zip(axes, chans):
+        ax.plot(rec.t[::step], ch.v[::step], lw=0.5, color="#1f77b4", label="signal")
+        ax.axhline(ch.baseline, color="k", ls="--", lw=0.8, label="baseline")
+        ax.axhline(ch.baseline + 4 * ch.sigma, color="grey", ls=":", lw=0.6)
+        ax.axhline(ch.baseline - 4 * ch.sigma, color="grey", ls=":", lw=0.6,
+                   label="+/-4 sigma")
+        _shade_regions(ax, bg, win)
+        for R in per_ch_results.get(ch.name, []):
+            ax.axvspan(R["t_onset_s"], R["t_end_s"], color="orange", alpha=0.30, zorder=1)
+            ax.annotate(f"E{R['event']}", (R["t_peak_s"], R["v_peak_V"]),
+                        textcoords="offset points", xytext=(0, 6), ha="center",
+                        fontsize=8, color="darkred")
+        ax.set_ylabel(f"{ch.name} [{ch.unit}]")
+        ax.grid(alpha=0.25)
+        ax.legend(loc="upper right", fontsize=7, ncol=3)
+    axes[-1].set_xlabel("time [s]")
+    axes[0].set_title(f"{os.path.basename(rec.path)}   "
+                      f"({rec.fs:,.0f} Hz, {len(rec.t):,} samples, "
+                      f"{len(chans)} channel(s))")
+    fig.tight_layout()
+    p = os.path.join(outdir, "overview.png")
+    fig.savefig(p, dpi=130)
+    plt.close(fig)
+    return p
+
+
+def plot_event(R, A, ch: Channel, outdir):
+    tt, vv = A["tt"], A["vv"]
+    t_ms = (tt - tt[0]) * 1e3
+    u = ch.unit
+    fig, axes = plt.subplots(3, 1, figsize=(12, 10), sharex=True,
+                             gridspec_kw={"height_ratios": [3, 1.3, 1.3]})
+    ax = axes[0]
+    ax.plot(t_ms, vv, lw=0.6, color="#1f77b4", label="signal")
+    ax.plot(t_ms, A["smooth"], lw=1.0, color="#ff7f0e", alpha=0.85,
+            label=f"smoothed (Savitzky-Golay, {A['smooth_win_ms']:.2f} ms)")
+    ax.axhline(ch.baseline, color="k", ls="--", lw=0.8, label="baseline")
+    # The +/-4 sigma guide lines, the exponential decay-fit overlay and the
+    # ringing-peak markers were deliberately removed from this panel to keep it
+    # readable. The underlying quantities are still computed and reported in the
+    # text output and CSVs -- the 4 sigma level in particular still defines event
+    # onset, end and duration; only the drawn lines are gone.
+    ax.plot(t_ms, ch.baseline + A["analytic_env"], color="green", lw=0.8, alpha=0.6,
+            label="amplitude envelope (Hilbert)")
+    ax.plot(t_ms, ch.baseline - A["analytic_env"], color="green", lw=0.8, alpha=0.6)
+    # Turning points of the curve (crests AND troughs). Plotted at their value on
+    # the heavier-smoothed trace, which is the curve they were actually detected on.
+    if len(A["extrema"]):
+        ax.plot(t_ms[A["extrema"]], A["smooth2"][A["extrema"]], "o", mfc="none",
+                mec="purple", ms=6, label="Ring extrema (curve direction change)")
+    ax.plot(t_ms[A["k_peak"]], vv[A["k_peak"]], "*", color="red", ms=15,
+            label="max-amplitude peak")
+    if len(A["infl_t"]):
+        ax.plot((A["infl_t"] - tt[0]) * 1e3, A["infl_v"], "s", color="black", ms=4,
+                label=f"inflection pts ({R['n_inflection_points']})")
+    ax.set_ylabel(f"voltage [{u}]")
+    # Only quote ringing frequency / Q when the event actually oscillates. Fitting a
+    # damped sinusoid to a smooth single pulse returns numbers, but they describe the
+    # decay of the pulse rather than any real resonance, so quoting them misleads.
+    if R.get("oscillatory") and np.isfinite(R["ring_freq_Hz"]):
+        q = f"{R['Q_factor']:.2f}" if np.isfinite(R["Q_factor"]) else "n/a"
+        ringtxt = f"ring {R['ring_freq_Hz']:.1f} Hz, Q {q}"
+    else:
+        ringtxt = "no ringing detected"
+    ax.set_title(f"'{R['channel']}'  event {R['event']}  |  peak {R['peak_dev_mV']:+.3g} m{u} "
+                 f"({R['peak_sigma']:.0f} sigma)  |  duration {R['event_duration_ms']:.3g} ms  |  "
+                 f"{ringtxt}\n--> {verdict(R)}")
+    ax.legend(loc="upper right", fontsize=7, ncol=2, framealpha=0.9)
+    # Reserve headroom so the (fairly wide) legend box cannot sit on top of the
+    # trace or hide the peak marker.
+    lo, hi = ax.get_ylim()
+    ax.set_ylim(lo, hi + 0.24 * (hi - lo))
+    ax.grid(alpha=0.25)
+
+    ax = axes[1]
+    ax.plot(t_ms, A["d1"], lw=0.6, color="#2ca02c")
+    ax.axhline(0, color="k", lw=0.5)
+    ax.set_ylabel(f"dV/dt [{u}/s]")
+    ax.annotate(f"max |slew| = {R['max_abs_slew_V_per_s']:.3g} {u}/s",
+                (0.01, 0.85), xycoords="axes fraction", fontsize=8)
+    ax.grid(alpha=0.25)
+
+    ax = axes[2]
+    ax.plot(t_ms, A["d2"], lw=0.6, color="#d62728")
+    ax.axhline(0, color="k", lw=0.5)
+    for x in (A["infl_t"] - tt[0]) * 1e3:
+        ax.axvline(x, color="black", lw=0.4, alpha=0.4)
+    ax.set_ylabel(f"d2V/dt2 [{u}/s^2]")
+    ax.set_xlabel(f"time since window start [ms]   (window starts at t = {tt[0]:.5f} s)")
+    ax.grid(alpha=0.25)
+
+    fig.tight_layout()
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", R["channel"])
+    p = os.path.join(outdir, f"event_{safe}_{R['event']:02d}.png")
+    fig.savefig(p, dpi=130)
+    plt.close(fig)
+    return p
+
+
+def find_rerise_split(dev, sigma, span, t, t_cand, dt, cfg: Config):
+    """Index at which to split `span` so a second shock at ~t_cand becomes its own event.
+
+    Looks for the pattern "decay to a local minimum, then rise again": the minimum is
+    the natural boundary. Returns None unless the rise above that minimum clears
+    cfg.split_min_sigma, so a smooth single decay is never chopped up.
+    """
+    s0, s1 = span
+    if s1 - s0 < 8:
+        return None
+    k = int(np.argmin(np.abs(t - t_cand)))
+    if not (s0 < k < s1):
+        return None
+    sep = int(round(cfg.split_min_sep_ms * 1e-3 / dt))
+    if k - s0 < sep or s1 - k < sep // 2:
+        return None
+
+    a = np.abs(dev)
+    # smooth lightly so the minimum is not a noise sample
+    w = max(3, int(round(5e-3 / dt)) | 1)
+    if w < len(a):
+        a = uniform_filter1d(a, size=w, mode="nearest")
+
+    lo = max(s0, k - int(round(1.0 / dt)))          # search back up to 1 s
+    k_min = lo + int(np.argmin(a[lo:k + 1]))
+    hi = min(s1, k + int(round(1.0 / dt)))          # and forward up to 1 s
+    k_max = k_min + int(np.argmax(a[k_min:hi + 1]))
+    if k_max <= k_min:
+        return None
+    rise = float(a[k_max] - a[k_min])
+    if sigma > 0 and rise / sigma < cfg.split_min_sigma:
+        return None
+    return k_min
+
+
+def reconcile_event_counts(rec, per_ch_results, per_ch_arrays, all_peaks, cfg: Config,
+                           dt, win_slice):
+    """Make every channel report the same events, when the evidence supports it.
+
+    Channels that saw fewer events than their peers are re-examined at the times the
+    other channels DID fire, and a span is split only where a real re-rise is present.
+    Nothing is invented: if no re-rise clears the threshold, the count stays as it was
+    and that is reported.
+    """
+    counts = {ch.name: len(per_ch_results.get(ch.name, [])) for ch in rec.channels}
+    if not counts:
+        return
+    target = cfg.expect_events if cfg.expect_events > 0 else max(counts.values())
+    if target <= 0 or all(v >= target for v in counts.values()):
+        return
+
+    src = ("you expect" if cfg.expect_events > 0
+           else f"the best-covered channel found")
+    print("\n" + "=" * 74)
+    print("  EVENT-COUNT RECONCILIATION")
+    print("=" * 74)
+    print(f"  target {target} event(s) per channel ({src} {target}); "
+          f"current: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+
+    for ch in rec.channels:
+        have = len(per_ch_results.get(ch.name, []))
+        if have >= target:
+            continue
+        # times where OTHER channels saw an event
+        cands = sorted({R["t_peak_s"] for c2 in rec.channels if c2.name != ch.name
+                        for R in per_ch_results.get(c2.name, [])})
+        if cfg.expect_events > 0 and not cands:
+            print(f"  channel '{ch.name}': {have}/{target} and no other channel has "
+                  f"event times to guide a split; leaving as is.")
+            continue
+
+        dev = ch.v - ch.baseline
+        spans = [A["span"] for A in per_ch_arrays.get(ch.name, [])]
+        mine = [R["t_peak_s"] for R in per_ch_results.get(ch.name, [])]
+        sep_s = cfg.split_min_sep_ms * 1e-3
+        new_spans, notes = [], []
+        for span in spans:
+            pieces = [span]
+            for tc in cands:
+                if any(abs(tc - mt) < sep_s for mt in mine):
+                    continue                      # this channel already has that event
+                out = []
+                for p in pieces:
+                    ks = find_rerise_split(dev, ch.sigma, p, rec.t, tc, dt, cfg)
+                    if ks is None:
+                        out.append(p)
+                    else:
+                        out.extend([(p[0], ks), (ks + 1, p[1])])
+                        notes.append((tc, rec.t[ks]))
+                pieces = out
+            new_spans.extend(pieces)
+
+        if len(new_spans) <= len(spans):
+            print(f"  channel '{ch.name}': {have}/{target} -- no re-rise above "
+                  f"{cfg.split_min_sigma:g} sigma found at the other channels' event "
+                  f"times, so nothing was split (this channel may genuinely not have "
+                  f"responded).")
+            continue
+
+        for tc, tsplit in notes:
+            print(f"  channel '{ch.name}': split at t={tsplit:.5f} s to expose the "
+                  f"event other channels see at t={tc:.5f} s")
+        new_spans.sort()
+        # Drop this channel's old ringing-peak rows; they belong to the pre-split
+        # events and would otherwise be duplicated in spike_peaks.csv.
+        all_peaks[:] = [p for p in all_peaks if p.get("channel") != ch.name]
+        cands2 = [analyze_event(i, rec.t, ch.v, s, ch, cfg, dt)
+                  for i, s in enumerate(new_spans)]
+        w_lo, w_hi = win_slice.start, win_slice.stop - 1
+        for R, _, A in cands2:
+            s0, s1 = A["span"]
+            R["truncated_by_window"] = bool(s0 <= w_lo or s1 >= w_hi)
+            R["from_split"] = True
+        res, arrs = [], []
+        for n, (R, pinfo, A) in enumerate(cands2):
+            R["event"] = n + 1
+            for pi in pinfo:
+                pi["event"] = n + 1
+            res.append(R)
+            arrs.append(A)
+            all_peaks.extend(pinfo)
+        per_ch_results[ch.name] = res
+        per_ch_arrays[ch.name] = arrs
+        print(f"  channel '{ch.name}': now {len(res)} event(s)")
+
+
+def event_groups(rec, per_ch_results, cfg: Config):
+    """Cluster events that occur at the same time across channels.
+
+    One group == one physical disturbance seen by however many channels caught it.
+    Grouping by time (rather than enumerating channel PAIRS) is what makes the
+    comparison scale: N channels give N traces per group, not N*(N-1)/2 panels.
+    """
+    items = []
+    for ch in rec.channels:
+        for R in per_ch_results.get(ch.name, []):
+            if np.isfinite(R.get("t_onset_s", np.nan)) and np.isfinite(R.get("t_end_s", np.nan)):
+                items.append((float(R["t_onset_s"]), float(R["t_end_s"]), ch, R))
+    items.sort(key=lambda x: x[0])
+
+    groups = []
+    for t0, t1, ch, R in items:
+        placed = False
+        for g in groups:
+            inter = min(g["t1"], t1) - max(g["t0"], t0)
+            shorter = min(g["t1"] - g["t0"], t1 - t0)
+            if shorter > 0 and inter / shorter >= cfg.overlap_frac:
+                g["t0"] = min(g["t0"], t0)
+                g["t1"] = max(g["t1"], t1)
+                g["members"].append((ch, R))
+                placed = True
+                break
+        if not placed:
+            groups.append({"t0": t0, "t1": t1, "members": [(ch, R)]})
+    return groups
+
+
+def plot_comparison(rec, per_ch_results, cfg: Config, outdir, max_groups=6):
+    """All channels overlaid, one column per simultaneous event -- scales to any N.
+
+    The previous layout drew one column per channel PAIR, so channel count entered
+    quadratically: six channels produced 21 columns and a figure 19,000 px wide.
+    Here each column is one disturbance with every participating channel drawn on
+    it, so width tracks the number of events and depth tracks the channel count.
+    """
+    groups = event_groups(rec, per_ch_results, cfg)
+    groups = [g for g in groups if g["members"]]
+    if not groups:
+        return None
+    dropped = max(0, len(groups) - max_groups)
+    if dropped:
+        # Keep the groups seen by the most channels -- those are the informative ones.
+        groups = sorted(groups, key=lambda g: (-len(g["members"]), g["t0"]))[:max_groups]
+        groups.sort(key=lambda g: g["t0"])
+        print(f"  NOTE: {dropped} further simultaneous event(s) not drawn in "
+              f"comparison.png (showing the {max_groups} seen by the most channels); "
+              f"all of them are in channel_comparison.csv")
+
+    ng = len(groups)
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    cidx = {ch.name: i for i, ch in enumerate(rec.channels)}
+
+    fig, axes = plt.subplots(3, ng, figsize=(max(6.0, 6.0 * ng), 11), squeeze=False,
+                             constrained_layout=True)
+    for j, g in enumerate(groups):
+        # Reference channel: the requested one if it took part, else the earliest peak.
+        mem = sorted(g["members"], key=lambda m: m[1]["t_peak_s"])
+        ref = None
+        if cfg.ref_channel:
+            for ch, R in mem:
+                if ch.name.lower() == cfg.ref_channel.lower():
+                    ref = (ch, R)
+                    break
+        ref = ref or mem[0]
+        pad = 0.15 * (g["t1"] - g["t0"])
+        m = (rec.t >= g["t0"] - pad) & (rec.t <= g["t1"] + pad)
+        tt = rec.t[m]
+
+        ax = axes[0, j]
+        for ch, R in mem:
+            c = colors[cidx[ch.name] % len(colors)]
+            ax.plot(tt, (ch.v[m] - ch.baseline), lw=0.7, color=c,
+                    label=f"{ch.name}  ({R['peak_dev_mV']:+.3g} m{ch.unit})")
+            ax.axvline(R["t_peak_s"], color=c, ls=":", lw=0.9, alpha=0.7)
+        ax.set_title(f"simultaneous event at t = {g['t0']:.3f} s\n"
+                     f"{len(mem)} of {len(rec.channels)} channel(s) responded", fontsize=9)
+        ax.set_ylabel("deviation from baseline")
+        ax.legend(fontsize=6, ncol=1)
+        ax.grid(alpha=0.25)
+
+        ax = axes[1, j]
+        for ch, R in mem:
+            c = colors[cidx[ch.name] % len(colors)]
+            d = ch.v[m] - ch.baseline
+            ax.plot(tt, d / (np.max(np.abs(d)) or 1.0), lw=0.8, color=c, label=ch.name)
+        ax.set_title(f"normalized shape (each scaled to its own peak)\n"
+                     f"reference for timing: '{ref[0].name}'", fontsize=9)
+        ax.set_ylabel("normalized")
+        ax.legend(fontsize=6)
+        ax.grid(alpha=0.25)
+
+        ax = axes[2, j]
+        refd = ref[0].v[m] - ref[0].baseline
+        drew = False
+        for ch, R in mem:
+            if ch.name == ref[0].name:
+                continue
+            d = ch.v[m] - ch.baseline
+            na = refd / (np.linalg.norm(refd) or 1.0)
+            nb = d / (np.linalg.norm(d) or 1.0)
+            xc = correlate(nb, na, mode="full")
+            lags = correlation_lags(len(nb), len(na), mode="full") * rec.dt * 1e3
+            span = max(50.0, 0.5 * (g["t1"] - g["t0"]) * 1e3)
+            keep = np.abs(lags) <= span
+            c = colors[cidx[ch.name] % len(colors)]
+            ax.plot(lags[keep], xc[keep], lw=0.8, color=c,
+                    label=f"{ch.name}: {lags[np.argmax(xc)]:+.2f} ms")
+            drew = True
+        if drew:
+            ax.axvline(0, color="k", lw=0.8, ls="--")
+            ax.set_title(f"cross-correlation vs '{ref[0].name}'\n"
+                         f"(positive lag => that channel lags the reference)", fontsize=9)
+            ax.set_xlabel("lag [ms]")
+            ax.set_ylabel("correlation")
+            ax.legend(fontsize=6)
+            ax.grid(alpha=0.25)
+        else:
+            ax.text(0.5, 0.5, "only one channel responded\nto this event -- "
+                              "nothing to correlate", ha="center", va="center")
+            ax.set_axis_off()
+
+    p = os.path.join(outdir, "comparison.png")
+    fig.savefig(p, dpi=130)
+    plt.close(fig)
+    return p
+
+
+def _asd(x, fs, cfg, fmax):
+    """Amplitude spectral density of x, restricted to f <= fmax."""
+    if len(x) < 16:
+        return None, None
+    nps = int(min(cfg.psd_nperseg, 2 ** int(np.floor(np.log2(len(x))))))
+    f, P = welch(x - x.mean(), fs=fs, nperseg=max(nps, 16))
+    m = (f > 0) & (f <= fmax)
+    return f[m], np.sqrt(P[m])
+
+
+def _spectrogram_of(x, fs, cfg, fmax):
+    """Spectrogram arrays for x, or (None, None, None) if it is too short."""
+    if len(x) < 32:
+        return None, None, None
+    if cfg.spec_nperseg > 0:
+        nps = cfg.spec_nperseg
+    else:
+        # Target ~20 Hz bins rather than a fixed length: 512 samples at 100 kHz
+        # would give 195 Hz bins and hide a 20 Hz oscillation entirely.
+        nps = int(2 ** round(np.log2(max(64.0, fs / 20.0))))
+    nps = int(min(nps, 2 ** int(np.floor(np.log2(max(len(x) / 4, 32))))))
+    nps = max(32, nps)
+    f, tsp, S = spectrogram(x - x.mean(), fs=fs, nperseg=nps, noverlap=nps // 2,
+                            scaling="density")
+    m = (f > 0) & (f <= fmax)
+    return f[m], tsp, 10 * np.log10(S[m] + 1e-30)
+
+
+def plot_spectra_combined(rec, chans, bg_slice, win_slice, cfg: Config, outdir):
+    """One figure comparing the background spectra of ALL channels side by side.
+
+    Replaces the per-channel spectrum figures when a recording has more than one
+    channel: the quantities that can be overlaid (spectral density, noise
+    distribution, Allan deviation) are drawn on shared axes so the channels can be
+    read against each other directly, and only the spectrogram -- which cannot be
+    overlaid -- gets one row per channel, on a shared time and frequency axis.
+    """
+    fs, u = rec.fs, chans[0].unit
+    fmax = cfg.fmax_hz if cfg.fmax_hz > 0 else fs / 2
+    n = len(chans)
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+
+    same_region = (bg_slice.start == win_slice.start and bg_slice.stop == win_slice.stop)
+
+    # A narrow third column holds one shared colorbar, so every panel spans the same
+    # horizontal extent and the frequency axes line up down the figure.
+    # constrained_layout (not tight_layout) so the colorbar column is accounted for in
+    # the grid and every row ends up the same width.
+    fig = plt.figure(figsize=(13, 4.2 + 2.6 * n + 3.2), constrained_layout=True)
+    gs = fig.add_gridspec(2 + n, 3, width_ratios=[1, 1, 0.045],
+                          height_ratios=[1.5] + [1.15] * n + [1.0])
+
+    # ---- row 0: amplitude spectral density, all channels overlaid ----
+    ax = fig.add_subplot(gs[0, 0:2])
+    for i, ch in enumerate(chans):
+        c = colors[i % len(colors)]
+        f, a = _asd(ch.v[bg_slice], fs, cfg, fmax)
+        if f is not None:
+            ax.loglog(f, a, lw=0.9, color=c, label=f"{ch.name} - background")
+        if not same_region:
+            f, a = _asd(ch.v[win_slice], fs, cfg, fmax)
+            if f is not None:
+                ax.loglog(f, a, lw=0.8, color=c, ls="--", alpha=0.75,
+                          label=f"{ch.name} - analysis window")
+        for r in ch.noise.get("_resonances", []):
+            ax.axvline(r["freq_Hz"], color=c, ls=":", lw=1.0, alpha=0.6)
+    ax.set_xlabel("frequency [Hz]")
+    ax.set_ylabel(f"amplitude spectral density [{u}/sqrt(Hz)]")
+    ttl = "background noise floor of every channel, overlaid"
+    if same_region:
+        ttl += "   (no --background given, so background = whole record)"
+    else:
+        ttl += "   (solid = background, dashed = analysis window)"
+    ax.set_title(ttl)
+    ax.legend(fontsize=7, ncol=max(1, n))
+    ax.grid(alpha=0.3, which="both")
+
+    # ---- rows 1..n: one spectrogram per channel ----
+    # All of them share ONE colour scale. Auto-scaling each panel separately would
+    # make identical colours mean different absolute PSDs, which silently defeats the
+    # whole point of putting them side by side.
+    specs = [_spectrogram_of(ch.v[win_slice], fs, cfg, fmax) for ch in chans]
+    finite = [S for _, _, S in specs if S is not None]
+    if finite:
+        allv = np.concatenate([S.ravel() for S in finite])
+        vmin, vmax = np.percentile(allv, 2.0), np.percentile(allv, 99.9)
+    else:
+        vmin = vmax = None
+
+    share, im = None, None
+    for i, (ch, (f, tsp, S_db)) in enumerate(zip(chans, specs)):
+        ax = fig.add_subplot(gs[1 + i, 0:2], sharex=share, sharey=share)
+        share = share or ax
+        if f is None:
+            ax.text(0.5, 0.5, "analysis window too short for a spectrogram",
+                    ha="center", va="center")
+            ax.set_axis_off()
+            continue
+        im = ax.pcolormesh(tsp + rec.t[win_slice][0], f, S_db, shading="nearest",
+                           cmap="viridis", vmin=vmin, vmax=vmax)
+        ax.set_yscale("log")
+        ax.set_ylabel("frequency [Hz]")
+        ax.set_title(f"'{ch.name}' -- spectrogram of the analysis window "
+                     f"(shared colour scale)", fontsize=9)
+        if i == n - 1:
+            ax.set_xlabel("time [s]")
+    if im is not None:
+        cax = fig.add_subplot(gs[1:1 + n, 2])
+        fig.colorbar(im, cax=cax, label=f"PSD [dB re 1 {u}^2/Hz]")
+
+    # ---- last row: noise distribution and Allan deviation, both overlaid ----
+    ax = fig.add_subplot(gs[1 + n, 0])
+    # Limit the x-range to the NOISE, not to the full excursion. When no background
+    # region was given the "background" contains the events, whose several-volt
+    # excursions would squeeze the actual noise into a single bin at zero.
+    lim = max((8.0 * ch.sigma for ch in chans if ch.sigma > 0), default=0.0)
+    clipped = 0
+    for i, ch in enumerate(chans):
+        xb = ch.v[bg_slice]
+        if len(xb) <= 8:
+            continue
+        c = colors[i % len(colors)]
+        dev = xb - np.median(xb)          # centre each channel so shapes can be compared
+        if lim > 0:
+            clipped += int(np.count_nonzero(np.abs(dev) > lim))
+            dev = dev[np.abs(dev) <= lim]
+            if len(dev) < 8:
+                continue
+        step = ch.noise.get("quantization_step_V", 0.0)
+        span = float(dev.max() - dev.min())
+        nb = (int(np.clip(round(span / step), 10, 150)) if step and span > 0
+              else min(120, max(10, len(dev) // 50)))
+        ax.hist(dev * 1e3, bins=nb, density=True, histtype="step", lw=1.1, color=c,
+                label=f"{ch.name} (sigma {ch.sigma*1e3:.2f} m{u})")
+    ax.set_xlabel(f"deviation from median [m{u}]")
+    ax.set_ylabel("density")
+    ttl = "background noise distribution (centred)"
+    if clipped:
+        ttl += f"\n{clipped:,} sample(s) beyond +/-8 sigma not shown"
+    ax.set_title(ttl, fontsize=9)
+    ax.set_yscale("log")
+    ax.legend(fontsize=7)
+    ax.grid(alpha=0.25)
+
+    ax = fig.add_subplot(gs[1 + n, 1:])
+    any_allan = False
+    for i, ch in enumerate(chans):
+        keys = sorted((k for k in ch.noise if k.startswith("allan_dev_")),
+                      key=lambda k: float(k.replace("allan_dev_", "").replace("s_V", "")))
+        if not keys:
+            continue
+        taus = [float(k.replace("allan_dev_", "").replace("s_V", "")) for k in keys]
+        ax.loglog(taus, [ch.noise[k] for k in keys], "o-", lw=1.2,
+                  color=colors[i % len(colors)], label=ch.name)
+        any_allan = True
+    if any_allan:
+        ax.set_xlabel("averaging time tau [s]")
+        ax.set_ylabel(f"Allan deviation [{u}]")
+        ax.set_title("background stability (Allan deviation)")
+        ax.legend(fontsize=7)
+        ax.grid(alpha=0.3, which="both")
+    else:
+        ax.text(0.5, 0.5, "background too short\nfor Allan deviation",
+                ha="center", va="center")
+        ax.set_axis_off()
+
+    p = os.path.join(outdir, "spectra_comparison.png")
+    fig.savefig(p, dpi=130)
+    plt.close(fig)
+    return p
+
+
+def plot_spectrum(rec, ch: Channel, bg_slice, win_slice, cfg: Config, outdir):
+    """PSD (background vs analysis window), spectrogram, and noise histogram."""
+    dt, fs, u = rec.dt, rec.fs, ch.unit
+    fmax = cfg.fmax_hz if cfg.fmax_hz > 0 else fs / 2
+
+    fig = plt.figure(figsize=(13, 10))
+    gs = fig.add_gridspec(3, 2, height_ratios=[1.2, 1.2, 1.0])
+
+    # --- PSD: background vs analysis window ---
+    ax = fig.add_subplot(gs[0, :])
+    for sl, label, color in ((bg_slice, "background (noise floor)", "tab:blue"),
+                             (win_slice, "analysis window", "tab:red")):
+        x = ch.v[sl]
+        if len(x) < 16:
+            continue
+        nps = int(min(cfg.psd_nperseg, 2 ** int(np.floor(np.log2(len(x))))))
+        f, P = welch(x - x.mean(), fs=fs, nperseg=max(nps, 16))
+        m = (f > 0) & (f <= fmax)
+        ax.loglog(f[m], np.sqrt(P[m]), lw=0.8, color=color, label=label)
+    # mark the resonances the event excited but the background does not contain
+    for r in ch.noise.get("_resonances", []):
+        ax.axvline(r["freq_Hz"], color="purple", ls=":", lw=1.0, alpha=0.8)
+        ax.annotate(f"{r['freq_Hz']:.0f} Hz", (r["freq_Hz"], ax.get_ylim()[1]),
+                    rotation=90, va="top", ha="right", fontsize=7, color="purple")
+    ax.set_xlabel("frequency [Hz]")
+    ax.set_ylabel(f"amplitude spectral density [{u}/sqrt(Hz)]")
+    ax.set_title(f"'{ch.name}' -- spectral content: background noise floor vs event window"
+                 + ("   (purple = excited resonances)" if ch.noise.get("_resonances") else ""))
+    ax.legend(fontsize=8)
+    ax.grid(alpha=0.3, which="both")
+
+    # --- spectrogram of the analysis window ---
+    ax = fig.add_subplot(gs[1, :])
+    x = ch.v[win_slice]
+    if len(x) >= 32:
+        # Resolution must be fine enough to show slow ring-downs: target ~20 Hz
+        # bins rather than a fixed segment length (512 samples at 100 kHz would
+        # give 195 Hz bins and hide a 20 Hz oscillation entirely).
+        if cfg.spec_nperseg > 0:
+            nps = cfg.spec_nperseg
+        else:
+            nps = int(2 ** round(np.log2(max(64.0, fs / 20.0))))
+        nps = int(min(nps, 2 ** int(np.floor(np.log2(max(len(x) / 4, 32))))))
+        nps = max(32, nps)
+        f, tsp, S = spectrogram(x - x.mean(), fs=fs, nperseg=nps,
+                               noverlap=nps // 2, scaling="density")
+        m = (f > 0) & (f <= fmax)
+        S_db = 10 * np.log10(S[m] + 1e-30)
+        im = ax.pcolormesh(tsp + rec.t[win_slice][0], f[m], S_db,
+                           shading="nearest", cmap="viridis")
+        ax.set_yscale("log")
+        fig.colorbar(im, ax=ax, label="PSD [dB re 1 " + u + "^2/Hz]", pad=0.01)
+        ax.set_ylabel("frequency [Hz]")
+        ax.set_xlabel("time [s]")
+        ax.set_title(f"'{ch.name}' -- spectrogram of the analysis window "
+                     f"(reveals transient/resonant content)")
+    else:
+        ax.text(0.5, 0.5, "analysis window too short for a spectrogram",
+                ha="center", va="center")
+        ax.set_axis_off()
+
+    # --- background noise histogram ---
+    ax = fig.add_subplot(gs[2, 0])
+    xb = ch.v[bg_slice]
+    if len(xb) > 8:
+        # Bin width must not be finer than the ADC quantization step, otherwise
+        # empty bins alternate with over-tall ones and the density is misleading.
+        step = ch.noise.get("quantization_step_V", 0.0)
+        span = float(xb.max() - xb.min())
+        if step and span > 0:
+            nb = int(np.clip(round(span / step), 10, 150))
+        else:
+            nb = min(120, max(10, len(xb) // 50))
+        ax.hist(xb, bins=nb, color="tab:blue", alpha=0.75, density=True)
+        mu, sd = np.mean(xb), np.std(xb)
+        xs = np.linspace(xb.min(), xb.max(), 200)
+        if sd > 0:
+            ax.plot(xs, np.exp(-0.5 * ((xs - mu) / sd) ** 2) / (sd * np.sqrt(2 * np.pi)),
+                    "r--", lw=1.2, label="Gaussian fit")
+            ax.legend(fontsize=8)
+        ax.set_xlabel(f"voltage [{u}]")
+        ax.set_ylabel("density")
+        ax.set_title("background noise distribution")
+        ax.grid(alpha=0.25)
+
+    # --- Allan deviation ---
+    ax = fig.add_subplot(gs[2, 1])
+    keys = sorted((k for k in ch.noise if k.startswith("allan_dev_")),
+                  key=lambda k: float(k.replace("allan_dev_", "").replace("s_V", "")))
+    if keys:
+        taus = [float(k.replace("allan_dev_", "").replace("s_V", "")) for k in keys]
+        vals = [ch.noise[k] for k in keys]
+        ax.loglog(taus, vals, "o-", lw=1.2)
+        ax.set_xlabel("averaging time tau [s]")
+        ax.set_ylabel(f"Allan deviation [{u}]")
+        ax.set_title("background stability (Allan deviation)")
+        ax.grid(alpha=0.3, which="both")
+    else:
+        ax.text(0.5, 0.5, "background too short\nfor Allan deviation",
+                ha="center", va="center")
+        ax.set_axis_off()
+
+    fig.tight_layout()
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", ch.name)
+    p = os.path.join(outdir, f"spectrum_{safe}.png")
+    fig.savefig(p, dpi=130)
+    plt.close(fig)
+    return p
+
+
+# ============================================================================
+# CLI
+# ============================================================================
+def build_argparser():
+    d = Config()
+    ap = argparse.ArgumentParser(
+        description="Detect and analyze pressure-spike / transient events in "
+                    "single- or multi-channel vacuum-gauge recordings.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    ap.add_argument("--csv", nargs="+", default=None, metavar="FILE",
+                    help="one or more input CSV files. Omit this to open a file "
+                         "picker and choose them graphically.")
+    ap.add_argument("--batch", default="", help="glob pattern; analyze every matching "
+                                                "CSV into its own subdirectory")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--merge", action="store_true",
+                   help="with several files: analyze them as ONE recording with "
+                        "multiple channels, as if measured at the same time "
+                        "(skips the merge prompt)")
+    g.add_argument("--no-merge", dest="no_merge", action="store_true",
+                   help="with several files: analyze each one separately "
+                        "(skips the merge prompt)")
+    ap.add_argument("--outdir", default=d.outdir, help="output directory")
+    ap.add_argument("--background", nargs=2, type=float, metavar=("T0", "T1"),
+                    help="quiet region [s] defining baseline and noise level")
+    ap.add_argument("--window", nargs=2, type=float, metavar=("T0", "T1"),
+                    help="analysis window [s]; applies to all channels")
+    ap.add_argument("-i", "--interactive", action="store_true",
+                    help="drag on the plot to pick the background and analysis regions")
+    ap.add_argument("--labels", default="", help="comma-separated channel label overrides")
+    ap.add_argument("--channels", default="", help="comma-separated subset of channels to analyze")
+    ap.add_argument("--expect-events", type=int, default=None, metavar="N",
+                    help="how many shock events you expect per channel. Channels that "
+                         "found fewer are re-examined at the times the other channels "
+                         "fired. Omit to be asked; pass 0 to let the program decide.")
+    ap.add_argument("--no-prompt", action="store_true",
+                    help="never ask interactively; use defaults / auto-detection")
+    ap.add_argument("--no-reconcile", dest="no_reconcile", action="store_true",
+                    help="do not try to make the channels agree on the event count")
+    ap.add_argument("--split-min-sigma", type=float, default=d.split_min_sigma,
+                    help="how large a re-rise (in sigma, above the local minimum) is "
+                         "needed before one event is split into two")
+    ap.add_argument("--overlap-frac", type=float, default=d.overlap_frac,
+                    help="how much two channels' events must overlap in time to be "
+                         "treated as the same disturbance. Lower it when channels "
+                         "respond with a lag comparable to the event duration, or "
+                         "those pairs are never compared.")
+    ap.add_argument("--ref-channel", default=d.ref_channel,
+                    help="reference channel for comparison lag sign (default: first)")
+    ap.add_argument("--env-window-ms", type=float, default=d.env_window_ms)
+    ap.add_argument("--detect-hi-sigma", type=float, default=d.detect_hi_sigma)
+    ap.add_argument("--detect-lo-sigma", type=float, default=d.detect_lo_sigma)
+    ap.add_argument("--merge-gap-ms", type=float, default=d.merge_gap_ms)
+    ap.add_argument("--pad-ms", type=float, default=d.pad_ms)
+    ap.add_argument("--min-peak-sigma", type=float, default=d.min_peak_sigma,
+                    help="min peak amplitude (in noise sigma) to count as a major spike")
+    ap.add_argument("--peak-prominence-sigma", type=float, default=d.peak_prominence_sigma)
+    ap.add_argument("--above-thr-sigma", type=float, default=d.above_thr_sigma)
+    ap.add_argument("--no-normalize", dest="no_normalize", action="store_true",
+                    help="skip the background-normalized (de-rippled) response analysis")
+    ap.add_argument("--notch-q", type=float, default=d.notch_q,
+                    help="sharpness of the de-ripple notches; higher = narrower")
+    ap.add_argument("--no-ripple-pass", dest="no_ripple_pass", action="store_true",
+                    help="disable the second, ripple-suppressed detection pass "
+                         "(local-mean / mean-shift) and judge events on amplitude only")
+    ap.add_argument("--lf-min-raw-sigma", type=float, default=d.lf_min_raw_sigma,
+                    help="an event found only by the ripple-suppressed pass must still "
+                         "reach this raw amplitude in sigma; lower it to catch even "
+                         "smaller spikes, raise it if background wander sneaks through")
+    ap.add_argument("--lf-margin", type=float, default=d.lf_margin,
+                    help="ripple-suppressed threshold, as a multiple of the extreme the "
+                         "background itself reaches; lower = more sensitive")
+    ap.add_argument("--fmax-hz", type=float, default=d.fmax_hz,
+                    help="upper frequency limit for spectral plots (0 = Nyquist)")
+    ap.add_argument("--psd-nperseg", type=int, default=d.psd_nperseg)
+    ap.add_argument("--spec-nperseg", type=int, default=d.spec_nperseg,
+                    help="spectrogram segment length (0 = auto, ~20 Hz resolution)")
+    ap.add_argument("--resonance-ratio", type=float, default=d.resonance_ratio,
+                    help="event/background PSD ratio to report an excited resonance")
+    ap.add_argument("--no-plots", action="store_true", help="skip PNG generation")
+    return ap
+
+
+def cfg_from_args(args) -> Config:
+    return Config(
+        csv="", outdir=args.outdir,
+        background=tuple(args.background) if args.background else None,
+        window=tuple(args.window) if args.window else None,
+        interactive=args.interactive,
+        env_window_ms=args.env_window_ms,
+        detect_hi_sigma=args.detect_hi_sigma,
+        detect_lo_sigma=args.detect_lo_sigma,
+        merge_gap_ms=args.merge_gap_ms, pad_ms=args.pad_ms,
+        min_peak_sigma=args.min_peak_sigma,
+        peak_prominence_sigma=args.peak_prominence_sigma,
+        above_thr_sigma=args.above_thr_sigma,
+        normalize_enable=not getattr(args, "no_normalize", False),
+        notch_q=args.notch_q,
+        lf_enable=not getattr(args, "no_ripple_pass", False),
+        lf_min_raw_sigma=args.lf_min_raw_sigma,
+        lf_margin=args.lf_margin,
+        psd_nperseg=args.psd_nperseg, spec_nperseg=args.spec_nperseg,
+        fmax_hz=args.fmax_hz, ref_channel=args.ref_channel,
+        overlap_frac=args.overlap_frac,
+        expect_events=max(0, int(getattr(args, "expect_events", 0) or 0)),
+        reconcile_channels=not getattr(args, "no_reconcile", False),
+        split_min_sigma=args.split_min_sigma,
+        resonance_ratio=args.resonance_ratio,
+    )
+
+
+# ============================================================================
+# Analysis driver (one file)
+# ============================================================================
+def analyze_file(cfg: Config, args, rec: Recording = None, notes=None) -> None:
+    """Run the whole analysis. Pass `rec` to analyze an already-built (e.g. merged)
+    recording instead of loading cfg.csv from disk."""
+    os.makedirs(cfg.outdir, exist_ok=True)
+    if rec is None:
+        rec = load_data(cfg.csv)
+    dt, fs = rec.dt, rec.fs
+
+    # optional label overrides / channel subset
+    if args.labels:
+        labs = [s.strip() for s in args.labels.split(",")]
+        for ch, lab in zip(rec.channels, labs):
+            if lab:
+                ch.name = lab
+    if args.channels:
+        want = [s.strip().lower() for s in args.channels.split(",")]
+        sel = [c for c in rec.channels if c.name.lower() in want]
+        if not sel:
+            sys.exit(f"ERROR: none of --channels {args.channels!r} matched "
+                     f"{[c.name for c in rec.channels]}")
+        rec.channels = sel
+
+    print("=" * 74)
+    print("  PRESSURE-SPIKE / TRANSIENT ANALYSIS")
+    print("=" * 74)
+    print(f"  file            : {os.path.basename(cfg.csv) if cfg.csv else rec.path}")
+    if notes:
+        for nt in notes:
+            print(f"     merge note   : {nt}")
+    print(f"  samples         : {len(rec.t):,} per channel")
+    print(f"  sampling rate   : {fs:,.0f} Hz  (dt = {dt * 1e6:.2f} us)")
+    print(f"  record duration : {rec.t[-1] - rec.t[0]:.5f} s  "
+          f"[{rec.t[0]:.5f} .. {rec.t[-1]:.5f}]")
+    print(f"  channels        : {', '.join(f'{c.name} [{c.unit}]' for c in rec.channels)}")
+
+    # ---- regions ----
+    bg, win = cfg.background, cfg.window
+    if cfg.interactive:
+        if not _WANT_INTERACTIVE:
+            print("  NOTE: no interactive backend available; falling back to "
+                  "automatic background estimation.")
+        else:
+            bg, win = select_regions_interactive(rec, bg, win)
+
+    bg_slice = _time_to_slice(rec.t, bg)
+    win_slice = _time_to_slice(rec.t, win)
+    print(f"  background      : "
+          f"{'auto (sigma-clipped over whole record)' if bg is None else f'{min(bg):.5f} .. {max(bg):.5f} s (user)'}")
+    print(f"  analysis window : "
+          f"{'whole record' if win is None else f'{min(win):.5f} .. {max(win):.5f} s (user)'}")
+
+    # ---- baseline, noise, envelope per channel ----
+    for ch in rec.channels:
+        if bg is None:
+            ch.baseline, ch.sigma = robust_baseline(ch.v, cfg.baseline_clip_sigma,
+                                                    cfg.baseline_iters)
+            ch.noise = analyze_background(rec.t, ch.v, dt, bg_slice, cfg)
+            ch.noise["_auto"] = True
+        else:
+            ch.noise = analyze_background(rec.t, ch.v, dt, bg_slice, cfg)
+            ch.baseline = ch.noise.get("mean_V", float(np.median(ch.v)))
+            ch.sigma = ch.noise.get("mad_sigma_V", 0.0) or ch.noise.get("std_V", 0.0)
+        if not ch.sigma or not np.isfinite(ch.sigma):
+            print(f"  WARNING: channel '{ch.name}' noise sigma is zero/invalid; "
+                  f"falling back to a whole-record estimate.")
+            ch.baseline, ch.sigma = robust_baseline(ch.v)
+
+        # Sanity-check a user-chosen background against a robust whole-record
+        # estimate. A background window that actually contains part of an event
+        # inflates sigma, which silently RAISES every detection threshold and
+        # distorts every amplitude reported in sigma. This is easy to hit when
+        # several files are merged, because one window has to serve them all.
+        if bg is not None:
+            rb, rs = robust_baseline(ch.v, cfg.baseline_clip_sigma, cfg.baseline_iters)
+            off = abs(ch.baseline - rb) / rs if rs > 0 else 0.0
+            infl = ch.sigma / rs if rs > 0 else 1.0
+            if off > 5.0 or infl > 5.0:
+                print(f"  WARNING: channel '{ch.name}': the chosen background region "
+                      f"looks CONTAMINATED by signal.")
+                if off > 5.0:
+                    print(f"           Baseline {ch.baseline:+.5g} sits {off:.0f} sigma "
+                          f"from the robust whole-record value {rb:+.5g}, so every "
+                          f"amplitude,")
+                    print(f"           impulse and 'returns to baseline' verdict for this "
+                          f"channel is measured from the wrong zero.")
+                if infl > 5.0:
+                    print(f"           Sigma {ch.sigma:.4g} is {infl:.1f}x the robust "
+                          f"estimate {rs:.4g}, so detection thresholds are too high "
+                          f"and events may be missed.")
+                print(f"           Pick a background window that is quiet in THIS channel.")
+        ch.env = energy_envelope(ch.v - ch.baseline,
+                                 max(1, int(round(cfg.env_window_ms * 1e-3 / dt))))
+        # frequencies the event excited that the quiet background does not contain
+        if bg_slice != win_slice:
+            ch.noise["_resonances"] = excited_resonances(ch.v, fs, bg_slice, win_slice, cfg)
+        print_background(ch, ch.noise)
+
+    # ---- event detection & per-event analysis ----
+    per_ch_results, per_ch_arrays, all_peaks = {}, {}, []
+    for ch in rec.channels:
+        eb = ch.env[bg_slice]
+        base_env = float(np.median(eb)) if len(eb) else float(np.median(ch.env))
+        sig_env = float(1.4826 * np.median(np.abs(eb - base_env))) if len(eb) else 0.0
+        if sig_env <= 0:
+            sig_env = float(1.4826 * np.median(np.abs(ch.env - np.median(ch.env)))) or 1e-12
+        spans = detect_events(ch.env, dt, base_env, sig_env, cfg, win_slice)
+
+        # Second pass: catch events buried in a coherent background ripple, where
+        # amplitude-vs-sigma has too little margin to fire.
+        lf_sig_of = {}
+        if cfg.lf_enable:
+            # Only treat the background slice as a clean, event-free sample when the
+            # user actually chose one. In auto mode it spans the whole record, so its
+            # "extreme" would include the events and push the threshold above them.
+            bgm = None
+            if bg is not None:
+                bgm = np.zeros(len(rec.t), dtype=bool)
+                bgm[bg_slice] = True
+            lf_hits = detect_events_lowfreq(ch.v - ch.baseline, dt, fs, ch.sigma,
+                                            cfg, win_slice, bgm)
+            n_new = 0
+            for s, e, g in lf_hits:
+                overlap = [k for k, (s0, s1) in enumerate(spans)
+                           if not (e < s0 or s > s1)]
+                if overlap:            # same event the amplitude pass already found
+                    for k in overlap:
+                        lf_sig_of[k] = max(lf_sig_of.get(k, 0.0), g)
+                else:                  # genuinely new event
+                    spans.append((s, e))
+                    lf_sig_of[len(spans) - 1] = g
+                    n_new += 1
+            if n_new:
+                print(f"  channel '{ch.name}': ripple-suppressed pass added {n_new} "
+                      f"event(s) that amplitude-vs-sigma alone missed")
+            order = sorted(range(len(spans)), key=lambda k: spans[k][0])
+            spans = [spans[k] for k in order]
+            lf_sig_of = {new_i: lf_sig_of[old_i]
+                         for new_i, old_i in enumerate(order) if old_i in lf_sig_of}
+
+        cands = [analyze_event(i, rec.t, ch.v, s, ch, cfg, dt)
+                 for i, s in enumerate(spans)]
+        for i, (R, _, _) in enumerate(cands):
+            R["lf_sigma"] = float(lf_sig_of.get(i, np.nan))
+        # Flag events that run into the analysis-window edge: their duration,
+        # decay and settling numbers are window-limited, not physical.
+        w_lo, w_hi = win_slice.start, win_slice.stop - 1
+        for R, _, A in cands:
+            s0, s1 = A["span"]
+            R["truncated_by_window"] = bool(s0 <= w_lo or s1 >= w_hi)
+        # An event counts as major if it is big in raw amplitude OR it was confirmed by
+        # the ripple-suppressed pass. The second route matters when sigma is set by a
+        # coherent ripple: a real spike can be only ~3 raw sigma yet unmistakable in
+        # the averaged statistic, and judging it on amplitude alone would discard it.
+        def _is_major(R):
+            return (R["peak_sigma"] >= cfg.min_peak_sigma
+                    or np.isfinite(R.get("lf_sigma", np.nan)))
+
+        major = [c for c in cands if _is_major(c[0])]
+        minor = [c for c in cands if not _is_major(c[0])]
+        n_lf_only = sum(1 for c in major if c[0]["peak_sigma"] < cfg.min_peak_sigma)
+        print(f"\n  channel '{ch.name}': {len(cands)} candidate(s) -> "
+              f"{len(major)} major spike(s) (>= {cfg.min_peak_sigma:g} sigma"
+              f"{f', or ripple-confirmed: {n_lf_only}' if n_lf_only else ''}), "
+              f"{len(minor)} minor excursion(s)")
+        for R, _, _ in minor:
+            print(f"     minor: t={R['t_peak_s']:.5f} s  "
+                  f"peak {R['peak_dev_mV']:+.3g} m{ch.unit} ({R['peak_sigma']:.1f} sigma)")
+
+        res, arrs = [], []
+        for n, (R, pinfo, A) in enumerate(major):
+            R["event"] = n + 1
+            for pi in pinfo:
+                pi["event"] = n + 1
+            res.append(R)
+            arrs.append(A)
+            all_peaks.extend(pinfo)
+        per_ch_results[ch.name] = res
+        per_ch_arrays[ch.name] = arrs
+
+    # ---- make the channels agree on how many events there were ----
+    if cfg.reconcile_channels or cfg.expect_events > 0:
+        reconcile_event_counts(rec, per_ch_results, per_ch_arrays, all_peaks, cfg,
+                               dt, win_slice)
+
+    # ---- cross-channel confirmation, then report ----
+    cross_channel_confirm(per_ch_results, cfg)
+    for ch in rec.channels:
+        for R in per_ch_results[ch.name]:
+            print_event(R, ch.unit)
+
+    # ---- pairwise comparison of co-occurring events ----
+    comparisons = []
+    chans = rec.channels
+
+    # ---- background-normalized ("de-rippled") response ----
+    norm_rows = []
+    if cfg.normalize_enable and any(per_ch_results.get(c.name) for c in rec.channels):
+        print("\n" + "=" * 74)
+        print("  BACKGROUND-NORMALIZED RESPONSE")
+        print("=" * 74)
+        print("  Coherent background lines are notched out so each sensor's actual")
+        print("  response to the shock can be compared on equal terms. Note that noise")
+        print("  subtracts from VARIANCE, not amplitude, hence 'excess RMS' below.")
+        norm_rows = normalized_response(rec, cfg, bg_slice, per_ch_results, per_ch_arrays)
+
+    if len(chans) >= 2:
+        print("\n" + "=" * 74)
+        print("  SIDE-BY-SIDE CHANNEL COMPARISON")
+        print("=" * 74)
+        order = list(chans)
+        # With a reference channel, compare everything AGAINST it: N-1 pairs instead of
+        # N(N-1)/2. For six channels that is 5 comparisons rather than 15, which keeps
+        # the report readable as channel count grows.
+        ref_only = False
+        if cfg.ref_channel:
+            hit = [c for c in order if c.name.lower() == cfg.ref_channel.lower()]
+            if hit:
+                order = hit + [c for c in order if c is not hit[0]]
+                ref_only = True
+                print(f"  comparing every channel against reference '{hit[0].name}' "
+                      f"({len(order) - 1} pair(s)); omit --ref-channel for all "
+                      f"{len(order) * (len(order) - 1) // 2} pairs")
+            else:
+                print(f"  NOTE: --ref-channel '{cfg.ref_channel}' is not a channel in "
+                      f"this file; comparing all pairs instead.")
+        elif len(order) > 3:
+            print(f"  {len(order)} channels -> {len(order) * (len(order) - 1) // 2} "
+                  f"pairwise comparisons. Use --ref-channel NAME to compare everything "
+                  f"against one reference instead.")
+        skipped_pairs = 0
+        for a in range(1 if ref_only else len(order)):
+            for b in range(a + 1, len(order)):
+                chA, chB = order[a], order[b]
+                before = len(comparisons)
+                for RA in per_ch_results[chA.name]:
+                    for RB in per_ch_results[chB.name]:
+                        inter = min(RA["t_end_s"], RB["t_end_s"]) - max(RA["t_onset_s"], RB["t_onset_s"])
+                        shorter = min(RA["t_end_s"] - RA["t_onset_s"],
+                                      RB["t_end_s"] - RB["t_onset_s"])
+                        if shorter > 0 and inter / shorter >= cfg.overlap_frac:
+                            C = compare_event_pair(rec.t, chA, chB, RA, RB, dt, cfg)
+                            comparisons.append(C)
+                            print_comparison(C)
+                if len(comparisons) == before:
+                    skipped_pairs += 1
+        if skipped_pairs:
+            # Say so rather than quietly reporting fewer comparisons than pairs.
+            print(f"\n  NOTE: {skipped_pairs} channel pair(s) produced no comparison "
+                  f"because their events overlap in time by less than "
+                  f"{cfg.overlap_frac*100:.0f}%.")
+            print(f"        Lower --overlap-frac if channels respond with a lag "
+                  f"comparable to the event duration.")
+        if not comparisons:
+            print("  (no co-occurring events found to compare)")
+
+    # ---- CSV outputs ----
+    outs = []
+    noise_rows = []
+    for ch in rec.channels:
+        row = {"channel": ch.name, "unit": ch.unit,
+               "baseline_used_V": ch.baseline, "sigma_used_V": ch.sigma}
+        row.update({k: v for k, v in ch.noise.items() if not k.startswith("_")})
+        noise_rows.append(row)
+    if norm_rows:
+        p = os.path.join(cfg.outdir, "normalized_response.csv")
+        pd.DataFrame(norm_rows).to_csv(p, index=False)
+        outs.append(p)
+
+    p = os.path.join(cfg.outdir, "background_noise.csv")
+    pd.DataFrame(noise_rows).to_csv(p, index=False)
+    outs.append(p)
+
+    res_rows = [dict(channel=ch.name, **r)
+                for ch in rec.channels for r in ch.noise.get("_resonances", [])]
+    if res_rows:
+        p = os.path.join(cfg.outdir, "excited_resonances.csv")
+        pd.DataFrame(res_rows).to_csv(p, index=False)
+        outs.append(p)
+
+    flat = [{k: v for k, v in R.items() if not k.startswith("_")}
+            for ch in rec.channels for R in per_ch_results[ch.name]]
+    p = os.path.join(cfg.outdir, "spike_summary.csv")
+    pd.DataFrame(flat).to_csv(p, index=False)
+    outs.append(p)
+
+    p = os.path.join(cfg.outdir, "spike_peaks.csv")
+    pd.DataFrame(all_peaks).to_csv(p, index=False)
+    outs.append(p)
+
+    if comparisons:
+        p = os.path.join(cfg.outdir, "channel_comparison.csv")
+        pd.DataFrame([{k: v for k, v in C.items() if not k.startswith("_")}
+                      for C in comparisons]).to_csv(p, index=False)
+        outs.append(p)
+
+    # ---- plots ----
+    if not args.no_plots:
+        # Also clear the spectrum figures: a recording may switch between the combined
+        # comparison figure and per-channel ones, and stale files from the other layout
+        # would sit alongside the new output looking current.
+        stale = (glob.glob(os.path.join(cfg.outdir, "event_*.png"))
+                 + glob.glob(os.path.join(cfg.outdir, "spectrum_*.png"))
+                 + glob.glob(os.path.join(cfg.outdir, "spectra_comparison.png"))
+                 + glob.glob(os.path.join(cfg.outdir, "normalized_*.png")))
+        for old in stale:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        outs.append(plot_overview(rec, per_ch_results, bg, win, cfg.outdir))
+        for ch in rec.channels:
+            for R, A in zip(per_ch_results[ch.name], per_ch_arrays[ch.name]):
+                outs.append(plot_event(R, A, ch, cfg.outdir))
+        # With several channels the spectra go into ONE comparison figure; a lone
+        # channel has nothing to compare against, so it keeps the standalone layout.
+        if len(rec.channels) >= 2:
+            outs.append(plot_spectra_combined(rec, list(rec.channels), bg_slice,
+                                              win_slice, cfg, cfg.outdir))
+        else:
+            for ch in rec.channels:
+                outs.append(plot_spectrum(rec, ch, bg_slice, win_slice, cfg,
+                                          cfg.outdir))
+        if norm_rows:
+            outs.extend(plot_normalized(rec, per_ch_results, cfg.outdir))
+        cp = plot_comparison(rec, per_ch_results, cfg, cfg.outdir)
+        if cp:
+            outs.append(cp)
+
+    print("\n" + "=" * 74)
+    print("  OUTPUT FILES")
+    print("=" * 74)
+    for o in outs:
+        if o:
+            print(f"  {o}")
+    print()
+
+
+def _merge_pref(args):
+    """True / False from the CLI flags, or None when the user should be asked."""
+    if getattr(args, "merge", False):
+        return True
+    if getattr(args, "no_merge", False):
+        return False
+    return None
+
+
+def analyze_separately(files, args, header="SEPARATE ANALYSIS"):
+    """Analyze each file on its own, into its own subdirectory."""
+    print(f"{header}: {len(files)} file(s), one result set each")
+    for f in files:
+        cfg = cfg_from_args(args)
+        cfg.csv = f
+        stem = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.splitext(os.path.basename(f))[0])
+        cfg.outdir = os.path.join(args.outdir, stem)
+        cfg.interactive = False   # never prompt once per file
+        print("\n\n" + "#" * 74)
+        print(f"#  {os.path.basename(f)}")
+        print("#" * 74)
+        try:
+            analyze_file(cfg, args)
+        except SystemExit as e:
+            print(f"  SKIPPED: {e}")
+        except Exception as e:
+            print(f"  ERROR analyzing {f}: {type(e).__name__}: {e}")
+
+
+def analyze_merged(files, args):
+    """Analyze several files as ONE recording, as if measured simultaneously."""
+    print(f"MERGED ANALYSIS: {len(files)} file(s) combined into one recording")
+    tags = _short_tags(files)
+    recs = []
+    for f, tag in zip(files, tags):
+        print(f"  loading '{tag}'  <-  {os.path.basename(f)}")
+        recs.append(load_data(f))
+    rec, notes = merge_recordings(recs, tags)
+    cfg = cfg_from_args(args)
+    cfg.csv = ""
+    cfg.outdir = os.path.join(args.outdir, "merged")
+    analyze_file(cfg, args, rec=rec, notes=notes)
+
+
+def main():
+    args = build_argparser().parse_args()
+
+    # Ask once per run how many events to expect, unless it was given or prompting is
+    # suppressed. Doing it here (not per file) keeps batch and merged runs to one ask.
+    if args.expect_events is None:
+        args.expect_events = 0 if args.no_prompt else ask_expected_events()
+        if args.expect_events:
+            print(f"Expecting {args.expect_events} event(s) per channel.")
+
+    if args.batch:
+        files = sorted(glob.glob(args.batch))
+        if not files:
+            sys.exit(f"ERROR: --batch pattern matched no files: {args.batch}")
+        if _merge_pref(args) is True:
+            analyze_merged(files, args)
+        else:
+            analyze_separately(files, args, header="BATCH MODE")
+        return
+
+    files = [os.path.abspath(f) for f in args.csv] if args.csv else []
+    merge = None
+
+    if not files:
+        # No files on the command line -> let the user pick them graphically.
+        files, merge, err = gui_select_inputs(_merge_pref(args))
+        if err:
+            sys.exit(f"ERROR: could not open the file picker: {err}\n"
+                     f"       Pass the files explicitly instead:\n"
+                     f"         --csv FILE [FILE ...]      or      --batch \"PATTERN\"")
+        if not files:
+            print("No file selected - nothing to analyze.")
+            return
+        print(f"Selected {len(files)} file(s):")
+        for f in files:
+            print(f"  {f}")
+
+    if len(files) == 1:
+        # Single file: go straight to analysis, asking nothing further.
+        cfg = cfg_from_args(args)
+        cfg.csv = files[0]
+        analyze_file(cfg, args)
+        return
+
+    if merge is None:
+        merge = _merge_pref(args)
+    if merge is None:
+        # Files came from the command line with no preference given: ask if we can,
+        # otherwise fall back to the safe, non-destructive interpretation.
+        _, gui_merge, err = (None, None, None)
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                root.attributes("-topmost", True)
+            except Exception:
+                pass
+            gui_merge = messagebox.askyesno(
+                "Merge the selected files?",
+                f"{len(files)} files were given.\n\n"
+                "YES  -  Merge them and analyze as one recording with multiple "
+                "channels, as if measured at the same time.\n\n"
+                "NO  -  Analyze each file separately.",
+                parent=root)
+            root.destroy()
+        except Exception:
+            gui_merge = None
+        if gui_merge is None:
+            print("  NOTE: several files given and no --merge/--no-merge flag and no GUI "
+                  "available; analyzing them separately.")
+            merge = False
+        else:
+            merge = gui_merge
+
+    if merge:
+        analyze_merged(files, args)
+    else:
+        analyze_separately(files, args)
+
+
+if __name__ == "__main__":
+    main()
